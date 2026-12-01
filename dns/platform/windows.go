@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/fosrl/newt/logger"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -85,6 +86,14 @@ func (w *WindowsDNSConfigurator) SetDNS(servers []netip.Addr) ([]netip.Addr, err
 		return nil, fmt.Errorf("set DNS servers: %w", err)
 	}
 
+	// Route every name to the new servers. Without this, Windows also asks
+	// the other adapters' servers and prefers their answer over NXDOMAIN.
+	// Failing here keeps the old behaviour (aliases resolve, but blocked
+	// names may still resolve through other adapters), so it is not fatal.
+	if err := setNRPTRule(servers); err != nil {
+		logger.Warn("Failed to add NRPT rule; DNS blocking may be bypassed: %v", err)
+	}
+
 	// Flush DNS cache
 	if err := w.flushDNSCache(); err != nil {
 		// Non-fatal, just log
@@ -100,9 +109,16 @@ func (w *WindowsDNSConfigurator) RestoreDNS() error {
 		return fmt.Errorf("no original state to restore")
 	}
 
+	// Remove the NRPT rule first: while it exists, every name goes to the
+	// proxy, which is about to go away.
+	nrptErr := RemoveNRPTRule()
+
 	// Clear the static DNS setting
 	if err := w.clearDNSServers(); err != nil {
 		return fmt.Errorf("clear DNS servers: %w", err)
+	}
+	if nrptErr != nil {
+		return nrptErr
 	}
 
 	// Flush DNS cache
@@ -113,16 +129,12 @@ func (w *WindowsDNSConfigurator) RestoreDNS() error {
 	return nil
 }
 
-// CleanupUncleanShutdown removes any DNS configuration left over from a previous crash
-// On Windows, we rely on the registry-based approach which doesn't leave orphaned state
-// in the same way as macOS scutil. The DNS settings are tied to the interface which
-// gets recreated on restart.
+// CleanupUncleanShutdown removes any DNS configuration left over from a previous crash.
+// The NameServer value is tied to the interface, which gets a new GUID when it is
+// recreated, so the old one is harmless. The NRPT rule is machine-wide and survives
+// reboots, and points at a proxy that no longer exists, so it must be removed.
 func (w *WindowsDNSConfigurator) CleanupUncleanShutdown() error {
-	// Windows DNS configuration via registry is interface-specific.
-	// When the WireGuard interface is recreated, it gets a new GUID,
-	// so there's no leftover state to clean up from previous sessions.
-	// The old interface's registry keys are effectively orphaned but harmless.
-	return nil
+	return RemoveNRPTRule()
 }
 
 // GetCurrentDNS returns the currently configured DNS servers

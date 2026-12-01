@@ -443,6 +443,15 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 	question := msg.Question[0]
 	logger.Debug("DNS query for %s (type %s)", question.Name, dns.TypeToString[question.Qtype])
 
+	// Firefox turns off its default DNS over HTTPS when this name does not
+	// resolve. Otherwise it can send queries straight to a DoH provider, past
+	// both the blocklists and Pangolin aliases.
+	if isDoHCanary(question.Name) {
+		logger.Debug("Answering NXDOMAIN for the Firefox DoH canary %s", question.Name)
+		p.writeResponse(udpConn, clientAddr, blockedResponse(msg))
+		return
+	}
+
 	// Blocked names are refused before anything else, including names that
 	// matchDomains would otherwise send straight to the host's own DNS servers.
 	if decision := p.blockDecision(question.Name); decision != notBlocked {
@@ -526,6 +535,26 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 
 	_, err = udpConn.WriteTo(responseData, clientAddr)
 	if err != nil {
+		logger.Error("Failed to send DNS response: %v", err)
+	}
+}
+
+// firefoxDoHCanary is the domain Firefox looks up to decide whether the
+// network wants its own resolver used. NXDOMAIN keeps Firefox on the system
+// resolver unless the user turned DoH on explicitly.
+const firefoxDoHCanary = "use-application-dns.net."
+
+func isDoHCanary(name string) bool {
+	return strings.EqualFold(name, firefoxDoHCanary)
+}
+
+func (p *DNSProxy) writeResponse(udpConn *gonet.UDPConn, clientAddr net.Addr, response *dns.Msg) {
+	responseData, err := response.Pack()
+	if err != nil {
+		logger.Error("Failed to pack DNS response: %v", err)
+		return
+	}
+	if _, err := udpConn.WriteTo(responseData, clientAddr); err != nil {
 		logger.Error("Failed to send DNS response: %v", err)
 	}
 }
