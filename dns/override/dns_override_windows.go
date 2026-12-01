@@ -84,6 +84,14 @@ func CleanupStaleState(interfaceName string) error {
 	return nil
 }
 
+// OverrideInstalled reports whether the machine-wide part of the DNS override
+// (the NRPT rule) is in place. A process that supervises the tunnel can use it
+// to find an override left behind by a tunnel that died, and remove it with
+// CleanupStaleState.
+func OverrideInstalled() bool {
+	return platform.NRPTRuleExists()
+}
+
 // ForceResetDNS forcibly clears any DNS override state: the in-memory
 // override if this process installed one, and the machine-wide NRPT rule
 // whichever process installed it.

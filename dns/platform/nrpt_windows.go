@@ -92,6 +92,16 @@ func RemoveNRPTRule() error {
 	return nil
 }
 
+// NRPTRuleExists reports whether olm's NRPT rule is installed.
+func NRPTRuleExists() bool {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, nrptLocalPath+`\`+nrptRuleKey, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	closeKey(key)
+	return true
+}
+
 // groupPolicyNRPTActive reports whether Group Policy supplies NRPT rules. When
 // it does, the DNS Client uses those and ignores the local rule table.
 func groupPolicyNRPTActive() bool {
