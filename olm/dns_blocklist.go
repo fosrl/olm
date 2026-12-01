@@ -18,8 +18,8 @@ import (
 // registration and again whenever the set of domains this user's roles block
 // changes. Every message replaces the whole list, and an empty "compressed"
 // field clears it. "compressed" is base64(zlib(newline separated domains)).
-// "logBlocks" says whether the server wants blocked queries reported back; it is
-// only set for orgs that have the DNS block log.
+// "logQueries" says whether the server wants queries (allowed and blocked)
+// reported back for the DNS query log; it is only set for orgs that keep one.
 //
 // "pageCompressed" (same encoding) holds blocked domains that browsers are sent
 // to the block page at "pageUrl" for, rather than failing the lookup. The
@@ -32,12 +32,12 @@ func (o *Olm) handleDNSBlocklist(msg websocket.WSMessage) {
 	}
 
 	var compressed, pageCompressed, pageURL string
-	var logBlocks bool
+	var logQueries bool
 	if m, ok := msg.Data.(map[string]interface{}); ok {
 		compressed, _ = m["compressed"].(string)
 		pageCompressed, _ = m["pageCompressed"].(string)
 		pageURL, _ = m["pageUrl"].(string)
-		logBlocks, _ = m["logBlocks"].(bool)
+		logQueries, _ = m["logQueries"].(bool)
 	} else {
 		logger.Error("Invalid DNS blocklist message")
 		return
@@ -68,8 +68,8 @@ func (o *Olm) handleDNSBlocklist(msg websocket.WSMessage) {
 		o.blocklist = bl
 		o.pageBlocklist = pageBl
 		o.pageURL = pageURL
-		logChanged := o.blockLogEnabled != logBlocks
-		o.blockLogEnabled = logBlocks
+		logChanged := o.queryLogEnabled != logQueries
+		o.queryLogEnabled = logQueries
 		proxy := o.dnsProxy
 		o.blocklistMu.Unlock()
 
@@ -77,7 +77,7 @@ func (o *Olm) handleDNSBlocklist(msg websocket.WSMessage) {
 			proxy.SetBlocklist(bl)
 			proxy.SetPageBlocklist(pageBl)
 			if logChanged {
-				o.applyBlockLogSender(proxy, logBlocks)
+				o.applyQueryLogSender(proxy, logQueries)
 			}
 			o.applyBlockPage(proxy)
 		}
@@ -101,7 +101,7 @@ func decodeDNSBlocklist(compressed string) (*dns.Blocklist, error) {
 
 // setupDNSBlocking prepares a freshly created DNS proxy for blocking: it applies
 // any blocklist that arrived before the proxy existed, and starts reporting
-// blocked queries if the server asked for that.
+// queries if the server asked for that.
 func (o *Olm) setupDNSBlocking() {
 	proxy := o.dnsProxy
 	o.apiServer.SetDNSBlockedProvider(proxy.BlockedCount)
@@ -110,7 +110,7 @@ func (o *Olm) setupDNSBlocking() {
 	o.blocklistMu.Lock()
 	bl := o.blocklist
 	pageBl := o.pageBlocklist
-	logBlocks := o.blockLogEnabled
+	logQueries := o.queryLogEnabled
 	o.blocklistMu.Unlock()
 	if bl != nil {
 		proxy.SetBlocklist(bl)
@@ -121,7 +121,7 @@ func (o *Olm) setupDNSBlocking() {
 	// May add the CA to the trust store, which can take a while. With no
 	// page list yet it clears browser policies a previous run left behind.
 	go o.applyBlockPage(proxy)
-	o.applyBlockLogSender(proxy, logBlocks)
+	o.applyQueryLogSender(proxy, logQueries)
 }
 
 // applyBlockPage starts or stops the block page server on proxy to match the
@@ -301,23 +301,23 @@ func (o *Olm) blockPageCAPEM() []byte {
 	return m.CertPEM()
 }
 
-// applyBlockLogSender turns reporting of blocked queries on or off. Reporting is
-// off unless the server asks for it, so servers without a block log are never
-// sent messages they cannot handle.
-func (o *Olm) applyBlockLogSender(proxy *dns.DNSProxy, enabled bool) {
+// applyQueryLogSender turns reporting of queries on or off. Reporting is off
+// unless the server asks for it, so servers without a query log are never sent
+// messages they cannot handle.
+func (o *Olm) applyQueryLogSender(proxy *dns.DNSProxy, enabled bool) {
 	if enabled {
-		proxy.SetBlockLogSender(o.sendDNSBlockLog)
+		proxy.SetQueryLogSender(o.sendDNSQueryLog)
 	} else {
-		proxy.SetBlockLogSender(nil)
+		proxy.SetQueryLogSender(nil)
 	}
 }
 
-// sendDNSBlockLog sends a batch of aggregated blocked queries to the server.
-func (o *Olm) sendDNSBlockLog(data string) error {
+// sendDNSQueryLog sends a batch of aggregated queries to the server.
+func (o *Olm) sendDNSQueryLog(data string) error {
 	if o.websocket == nil {
 		return fmt.Errorf("not connected")
 	}
-	return o.websocket.SendMessageNoLog("olm/dns/blocklog", map[string]interface{}{
+	return o.websocket.SendMessageNoLog("olm/dns/querylog", map[string]interface{}{
 		"compressed": data,
 	})
 }
@@ -330,6 +330,6 @@ func (o *Olm) clearDNSBlocklist() {
 	o.blocklist = nil
 	o.pageBlocklist = nil
 	o.pageURL = ""
-	o.blockLogEnabled = false
+	o.queryLogEnabled = false
 	o.blocklistMu.Unlock()
 }

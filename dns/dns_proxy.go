@@ -77,9 +77,9 @@ type DNSProxy struct {
 	// whole by SetBlocklist so queries read it without locking. A nil pointer
 	// (the default) blocks nothing.
 	blocklist atomic.Pointer[Blocklist]
-	// blockLog aggregates blocked queries for reporting to the server. Nil when
-	// the server did not ask for blocks to be reported.
-	blockLog atomic.Pointer[BlockLog]
+	// queryLog aggregates queries (allowed and blocked) for reporting to the
+	// server. Nil when the server did not ask for queries to be reported.
+	queryLog atomic.Pointer[QueryLog]
 	// blockedCount is every query blocked since the proxy started, whether or
 	// not blocks are reported.
 	blockedCount atomic.Uint64
@@ -299,8 +299,8 @@ func (p *DNSProxy) Stop() {
 	}
 	p.cancel()
 
-	// Flush any pending block log entries while the websocket is still up.
-	p.SetBlockLogSender(nil)
+	// Flush any pending query log entries while the websocket is still up.
+	p.SetQueryLogSender(nil)
 
 	// Close the endpoint first to unblock any pending Read() calls in runPacketSender
 	if p.ep != nil {
@@ -456,9 +456,7 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 	// matchDomains would otherwise send straight to the host's own DNS servers.
 	if decision := p.blockDecision(question.Name); decision != notBlocked {
 		p.blockedCount.Add(1)
-		if bl := p.blockLog.Load(); bl != nil {
-			bl.Record(strings.ToLower(strings.TrimSuffix(question.Name, ".")))
-		}
+		p.logQuery(question.Name, QueryActionBlocked)
 		var response *dns.Msg
 		if decision == blockWithPage {
 			logger.Debug("Sending DNS query for %s to the block page", question.Name)
@@ -477,6 +475,8 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 		}
 		return
 	}
+
+	p.logQuery(question.Name, QueryActionAllowed)
 
 	// If matchDomains is configured and this query's name doesn't match any of
 	// the configured patterns, skip local records and upstream entirely and
@@ -679,16 +679,23 @@ func (p *DNSProxy) ListenTCP(port uint16) (net.Listener, error) {
 	return gonet.NewTCPListener(p.stack, &wq, ep), nil
 }
 
-// SetBlockLogSender enables reporting of blocked queries. Blocked queries are
-// aggregated and handed to send in batches. Passing nil stops reporting and
+// SetQueryLogSender enables reporting of queries, allowed and blocked. Queries
+// are aggregated and handed to send in batches. Passing nil stops reporting and
 // flushes what is pending.
-func (p *DNSProxy) SetBlockLogSender(send BlockLogSendFunc) {
-	var next *BlockLog
+func (p *DNSProxy) SetQueryLogSender(send QueryLogSendFunc) {
+	var next *QueryLog
 	if send != nil {
-		next = NewBlockLog(send)
+		next = NewQueryLog(send)
 	}
-	if old := p.blockLog.Swap(next); old != nil {
+	if old := p.queryLog.Swap(next); old != nil {
 		old.Stop()
+	}
+}
+
+// logQuery records a query in the query log when reporting is on.
+func (p *DNSProxy) logQuery(name, action string) {
+	if ql := p.queryLog.Load(); ql != nil {
+		ql.Record(strings.ToLower(strings.TrimSuffix(name, ".")), action)
 	}
 }
 

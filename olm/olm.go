@@ -59,8 +59,8 @@ type Olm struct {
 	// so a slow decode of an older one can't overwrite a newer one.
 	blocklistMu sync.Mutex
 	blocklist   *dns.Blocklist
-	// blockLogEnabled is whether the server wants blocked queries reported.
-	blockLogEnabled bool
+	// queryLogEnabled is whether the server wants DNS queries reported.
+	queryLogEnabled bool
 	blocklistSeq    atomic.Uint64
 	// pageBlocklist holds the blocked domains that get the block page at
 	// pageURL instead of a failed lookup. Guarded by blocklistMu.
