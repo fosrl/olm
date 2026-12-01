@@ -246,3 +246,34 @@ func flatten(pkt *stack.PacketBuffer) []byte {
 	}
 	return out
 }
+
+func TestBlockDecisionWithAllowList(t *testing.T) {
+	proxy := &DNSProxy{recordStore: NewDNSRecordStore()}
+	proxy.SetBlocklist(NewBlocklist([]string{"example.com"}))
+	proxy.SetPageBlocklist(NewBlocklist([]string{"social.example"}))
+	proxy.SetBlockPageActive(true)
+	proxy.SetAllowlist(NewBlocklist([]string{"music.example.com", "chat.social.example"}))
+
+	cases := []struct {
+		name string
+		want blockDecisionKind
+	}{
+		{"example.com.", blockFail},
+		{"www.example.com.", blockFail},
+		{"music.example.com.", notBlocked},
+		{"cdn.music.example.com.", notBlocked},
+		{"social.example.", blockWithPage},
+		{"chat.social.example.", notBlocked},
+		{"unlisted.example.", notBlocked},
+	}
+	for _, c := range cases {
+		if got := proxy.blockDecision(c.name); got != c.want {
+			t.Errorf("%s: decision = %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	proxy.SetAllowlist(nil)
+	if got := proxy.blockDecision("music.example.com."); got != blockFail {
+		t.Errorf("cleared allow list: decision = %v, want blockFail", got)
+	}
+}

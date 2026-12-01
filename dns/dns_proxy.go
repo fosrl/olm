@@ -89,6 +89,11 @@ type DNSProxy struct {
 	// domains in blocklist. Swapped whole like blocklist.
 	pageList        atomic.Pointer[Blocklist]
 	blockPageActive atomic.Bool
+	// allowList holds domains the server allows even though a parent domain
+	// is on blocklist or pageList, such as music.example.com allowed while
+	// example.com is blocked. A name it matches is never blocked. Swapped
+	// whole like blocklist.
+	allowList atomic.Pointer[Blocklist]
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -569,9 +574,9 @@ const (
 	blockWithPage
 )
 
-// blockDecision decides how to answer a query for name. Names that have a
-// local record (Pangolin aliases) are never blocked, so a bad blocklist entry
-// cannot break access to private resources. A name on the page list fails
+// blockDecision decides how to answer a query for name. Names on the allow
+// list, and names that have a local record (Pangolin aliases), are never
+// blocked, so a bad blocklist entry cannot break access to private resources. A name on the page list fails
 // like any other blocked name while the block page is not active, for example
 // because the system does not trust its certificate.
 func (p *DNSProxy) blockDecision(name string) blockDecisionKind {
@@ -579,7 +584,7 @@ func (p *DNSProxy) blockDecision(name string) blockDecisionKind {
 	if !page && !p.blocklist.Load().Blocked(name) {
 		return notBlocked
 	}
-	if p.hasLocalAddressRecord(name) {
+	if p.allowList.Load().Blocked(name) || p.hasLocalAddressRecord(name) {
 		return notBlocked
 	}
 	if page && p.blockPageActive.Load() {
@@ -648,6 +653,12 @@ func (p *DNSProxy) SetBlocklist(bl *Blocklist) {
 // clear it.
 func (p *DNSProxy) SetPageBlocklist(bl *Blocklist) {
 	p.pageList.Store(bl)
+}
+
+// SetAllowlist replaces the set of domains (with their subdomains) that are
+// never blocked, whatever the block lists say. Pass nil to clear it.
+func (p *DNSProxy) SetAllowlist(bl *Blocklist) {
+	p.allowList.Store(bl)
 }
 
 // SetBlockPageActive sets whether domains on the page list resolve to the

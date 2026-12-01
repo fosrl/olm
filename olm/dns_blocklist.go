@@ -25,18 +25,24 @@ import (
 // to the block page at "pageUrl" for, rather than failing the lookup. The
 // server leaves them out of "compressed". Both are absent when no domain gets
 // the block page.
+//
+// "allowCompressed" (same encoding) holds allowed domains that sit under a
+// domain in one of the lists, for example music.example.com when example.com
+// is blocked. They and their subdomains are never blocked. Absent when there
+// are none.
 func (o *Olm) handleDNSBlocklist(msg websocket.WSMessage) {
 	if !o.tunnelRunning {
 		logger.Debug("Tunnel is no longer running, ignoring DNS blocklist")
 		return
 	}
 
-	var compressed, pageCompressed, pageURL string
+	var compressed, pageCompressed, allowCompressed, pageURL string
 	var logQueries bool
 	if m, ok := msg.Data.(map[string]interface{}); ok {
 		compressed, _ = m["compressed"].(string)
 		pageCompressed, _ = m["pageCompressed"].(string)
 		pageURL, _ = m["pageUrl"].(string)
+		allowCompressed, _ = m["allowCompressed"].(string)
 		logQueries, _ = m["logQueries"].(bool)
 	} else {
 		logger.Error("Invalid DNS blocklist message")
@@ -58,6 +64,11 @@ func (o *Olm) handleDNSBlocklist(msg websocket.WSMessage) {
 			logger.Error("Failed to decode DNS block page list: %v", err)
 			return
 		}
+		allowBl, err := decodeDNSBlocklist(allowCompressed)
+		if err != nil {
+			logger.Error("Failed to decode DNS allow list: %v", err)
+			return
+		}
 
 		o.blocklistMu.Lock()
 		if o.blocklistSeq.Load() != seq {
@@ -67,6 +78,7 @@ func (o *Olm) handleDNSBlocklist(msg websocket.WSMessage) {
 		}
 		o.blocklist = bl
 		o.pageBlocklist = pageBl
+		o.allowBlocklist = allowBl
 		o.pageURL = pageURL
 		logChanged := o.queryLogEnabled != logQueries
 		o.queryLogEnabled = logQueries
@@ -74,6 +86,9 @@ func (o *Olm) handleDNSBlocklist(msg websocket.WSMessage) {
 		o.blocklistMu.Unlock()
 
 		if proxy != nil {
+			// Allow list first, so no query sees new block lists without
+			// their exceptions.
+			proxy.SetAllowlist(allowBl)
 			proxy.SetBlocklist(bl)
 			proxy.SetPageBlocklist(pageBl)
 			if logChanged {
@@ -81,7 +96,7 @@ func (o *Olm) handleDNSBlocklist(msg websocket.WSMessage) {
 			}
 			o.applyBlockPage(proxy)
 		}
-		logger.Info("DNS blocklist updated: %d domains, %d with block page", bl.Len(), pageBl.Len())
+		logger.Info("DNS blocklist updated: %d domains, %d with block page, %d allowed exceptions", bl.Len(), pageBl.Len(), allowBl.Len())
 	}()
 }
 
@@ -110,8 +125,12 @@ func (o *Olm) setupDNSBlocking() {
 	o.blocklistMu.Lock()
 	bl := o.blocklist
 	pageBl := o.pageBlocklist
+	allowBl := o.allowBlocklist
 	logQueries := o.queryLogEnabled
 	o.blocklistMu.Unlock()
+	if allowBl != nil {
+		proxy.SetAllowlist(allowBl)
+	}
 	if bl != nil {
 		proxy.SetBlocklist(bl)
 	}
@@ -329,6 +348,7 @@ func (o *Olm) clearDNSBlocklist() {
 	o.blocklistSeq.Add(1)
 	o.blocklist = nil
 	o.pageBlocklist = nil
+	o.allowBlocklist = nil
 	o.pageURL = ""
 	o.queryLogEnabled = false
 	o.blocklistMu.Unlock()

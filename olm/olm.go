@@ -66,6 +66,9 @@ type Olm struct {
 	// pageURL instead of a failed lookup. Guarded by blocklistMu.
 	pageBlocklist *dns.Blocklist
 	pageURL       string
+	// allowBlocklist holds allowed domains that override both lists above.
+	// Guarded by blocklistMu.
+	allowBlocklist *dns.Blocklist
 	// blockPage owns this device's block page CA, created on first use.
 	// blockPageServer serves the redirect to the block page on
 	// blockPageProxy's address. Guarded by blockPageMu, which can be held for
