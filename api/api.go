@@ -104,8 +104,9 @@ type StatusResponse struct {
 	ExitNodeStatus  *ExitNodeStatus         `json:"exitNode,omitempty"`
 	GatewayActive   bool                    `json:"gatewayActive,omitempty"`
 	GatewaySiteIds  []int                   `json:"gatewaySiteIds,omitempty"`
-	DNSBlocked      uint64                  `json:"dnsBlocked,omitempty"` // DNS queries refused by the blocklist since the tunnel started
-	BlockPage       *BlockPageStatus        `json:"blockPage,omitempty"`  // set while the server sends domains that get a block page
+	DNSBlocked      uint64                  `json:"dnsBlocked,omitempty"`   // DNS queries refused by the blocklist since the tunnel started
+	BlockPage       *BlockPageStatus        `json:"blockPage,omitempty"`    // set while the server sends domains that get a block page, or AI apps to govern
+	AIGovernance    *AIGovernanceStatus     `json:"aiGovernance,omitempty"` // set while the server sends AI apps to govern
 
 	GatewaySiteResourceId int `json:"gatewaySiteResourceId,omitempty"` // the gateway site resource the selection belongs to; 0 when inactive
 }
@@ -128,6 +129,20 @@ type BlockPageStatus struct {
 	// then fetch it from GET /blockpage/ca, add it to the trust store with
 	// the user's approval, and call POST /blockpage/recheck.
 	NeedsTrust bool `json:"needsTrust,omitempty"`
+}
+
+// AIGovernanceStatus describes whether olm is governing AI apps. It needs the
+// same trusted CA as the block page (see BlockPageStatus); without it AI apps
+// are not governed.
+type AIGovernanceStatus struct {
+	// Active is whether AI app traffic goes through olm's proxy.
+	Active bool `json:"active"`
+	// Apps is the number of apps the policy names.
+	Apps int `json:"apps"`
+	// PolicyVersion identifies the policy in effect.
+	PolicyVersion string `json:"policyVersion,omitempty"`
+	// Error is why governance is not active, if known.
+	Error string `json:"error,omitempty"`
 }
 
 type MetadataChangeRequest struct {
@@ -184,6 +199,9 @@ type API struct {
 	blockPageProvider   func() *BlockPageStatus
 	blockPageCAProvider func() []byte
 	blockPageRecheck    func() *BlockPageStatus
+	// aiGovernanceProvider reports the AI governance status (nil when no
+	// policy is in effect).
+	aiGovernanceProvider func() *AIGovernanceStatus
 
 	version string
 	agent   string
@@ -484,6 +502,21 @@ func (s *API) handleBlockPageRecheck(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(st)
 }
 
+// SetAIGovernanceProvider sets the function that reports the AI governance
+// status. Pass nil to clear it.
+func (s *API) SetAIGovernanceProvider(fn func() *AIGovernanceStatus) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.aiGovernanceProvider = fn
+}
+
+func (s *API) aiGovernance() *AIGovernanceStatus {
+	if s.aiGovernanceProvider == nil {
+		return nil
+	}
+	return s.aiGovernanceProvider()
+}
+
 func (s *API) blockPage() *BlockPageStatus {
 	if s.blockPageProvider == nil {
 		return nil
@@ -684,6 +717,7 @@ func (s *API) handleStatus(w http.ResponseWriter, r *http.Request) {
 		GatewaySiteIds:  s.gatewaySiteIds,
 		DNSBlocked:      s.dnsBlocked(),
 		BlockPage:       s.blockPage(),
+		AIGovernance:    s.aiGovernance(),
 
 		GatewaySiteResourceId: s.gatewaySiteResourceId,
 	}
@@ -859,6 +893,7 @@ func (s *API) GetStatus() StatusResponse {
 		GatewaySiteIds:  s.gatewaySiteIds,
 		DNSBlocked:      s.dnsBlocked(),
 		BlockPage:       s.blockPage(),
+		AIGovernance:    s.aiGovernance(),
 
 		GatewaySiteResourceId: s.gatewaySiteResourceId,
 	}

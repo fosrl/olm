@@ -94,6 +94,11 @@ type DNSProxy struct {
 	// example.com is blocked. A name it matches is never blocked. Swapped
 	// whole like blocklist.
 	allowList atomic.Pointer[Blocklist]
+	// intercept reports hosts whose traffic olm's AI governance proxy
+	// handles. While interceptActive is set, lookups of them answer with
+	// proxyIP like block page names. Nil intercepts nothing.
+	intercept       atomic.Pointer[func(host string) bool]
+	interceptActive atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -483,6 +488,14 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 
 	p.logQuery(question.Name, QueryActionAllowed)
 
+	// Hosts of governed AI apps go to the proxy on proxyIP, which forwards
+	// what it lets through to the real host.
+	if p.Intercepted(question.Name) {
+		logger.Debug("Sending DNS query for %s to the AI governance proxy", question.Name)
+		p.writeResponse(udpConn, clientAddr, p.blockPageResponse(msg, question))
+		return
+	}
+
 	// If matchDomains is configured and this query's name doesn't match any of
 	// the configured patterns, skip local records and upstream entirely and
 	// send it straight to the host's own system DNS servers.
@@ -610,6 +623,84 @@ func (p *DNSProxy) hasLocalAddressRecord(name string) bool {
 // page server uses it to decide which names it answers for.
 func (p *DNSProxy) PageBlocked(host string) bool {
 	return p.blockDecision(host) == blockWithPage
+}
+
+// Intercepted reports whether lookups of name answer with the proxy's own
+// address for the AI governance proxy. Names with a local record (Pangolin
+// aliases) are never intercepted.
+func (p *DNSProxy) Intercepted(name string) bool {
+	if !p.interceptActive.Load() {
+		return false
+	}
+	fn := p.intercept.Load()
+	if fn == nil || !(*fn)(strings.TrimSuffix(name, ".")) {
+		return false
+	}
+	return !p.hasLocalAddressRecord(name)
+}
+
+// SetInterceptor sets the function that picks the hosts sent to the AI
+// governance proxy. Pass nil to intercept nothing.
+func (p *DNSProxy) SetInterceptor(fn func(host string) bool) {
+	if fn == nil {
+		p.intercept.Store(nil)
+		return
+	}
+	p.intercept.Store(&fn)
+}
+
+// SetInterceptActive sets whether intercepted hosts resolve to the proxy. Only
+// set it while the server on ports 80 and 443 (see ListenTCP) runs.
+func (p *DNSProxy) SetInterceptActive(active bool) {
+	p.interceptActive.Store(active)
+}
+
+// ResolveUpstream looks up host's addresses the way the proxy resolves names
+// it does not answer itself (local records, then upstream or local DNS),
+// skipping blocking and interception. The AI governance proxy uses it to reach
+// the real host: the system resolver points back at this proxy.
+func (p *DNSProxy) ResolveUpstream(ctx context.Context, host string) ([]netip.Addr, error) {
+	name := dns.Fqdn(strings.ToLower(host))
+	var addrs []netip.Addr
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		query := new(dns.Msg)
+		query.SetQuestion(name, qtype)
+		question := query.Question[0]
+		var response *dns.Msg
+		if p.matchesConfiguredDomains(name) {
+			response = p.checkLocalRecords(query, question)
+			if response == nil {
+				response = p.forwardToUpstream(query)
+			}
+		} else {
+			response = p.forwardToLocalDNS(query)
+		}
+		if response == nil {
+			continue
+		}
+		for _, rr := range response.Answer {
+			switch r := rr.(type) {
+			case *dns.A:
+				if a, ok := netip.AddrFromSlice(r.A.To4()); ok {
+					addrs = append(addrs, a)
+				}
+			case *dns.AAAA:
+				if a, ok := netip.AddrFromSlice(r.AAAA); ok {
+					addrs = append(addrs, a)
+				}
+			}
+		}
+		if len(addrs) > 0 {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("could not resolve %s", host)
+	}
+	return addrs, nil
 }
 
 // blockPageResponse answers a query for a domain that gets the block page: an

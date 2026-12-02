@@ -137,6 +137,7 @@ func (o *Olm) setupDNSBlocking() {
 	if pageBl != nil {
 		proxy.SetPageBlocklist(pageBl)
 	}
+	o.setupAIGovernance(proxy)
 	// May add the CA to the trust store, which can take a while. With no
 	// page list yet it clears browser policies a previous run left behind.
 	go o.applyBlockPage(proxy)
@@ -144,11 +145,12 @@ func (o *Olm) setupDNSBlocking() {
 }
 
 // applyBlockPage starts or stops the block page server on proxy to match the
-// current page list. The server only runs while the system trusts this
-// device's block page CA; otherwise the domains on the page list fail to
-// resolve like any other blocked domain.
+// current page list and AI governance policy. The server only runs while the
+// system trusts this device's block page CA; otherwise the domains on the page
+// list fail to resolve like any other blocked domain, and AI apps are not
+// governed.
 //
-// Browser policies only carry the CA while a page list is in use; otherwise
+// Browser policies only carry the CA while the server is in use; otherwise
 // they are taken out again.
 func (o *Olm) applyBlockPage(proxy *dns.DNSProxy) {
 	o.blockPageMu.Lock()
@@ -164,7 +166,8 @@ func (o *Olm) applyBlockPage(proxy *dns.DNSProxy) {
 	if proxy.Stopped() {
 		return
 	}
-	if pageBl.Len() == 0 || pageURL == "" || o.olmConfig.DisableBlockPage {
+	pageInUse := pageBl.Len() > 0 && pageURL != ""
+	if (!pageInUse && !o.aiGovernanceInUse()) || o.olmConfig.DisableBlockPage {
 		o.stopBlockPageLocked()
 		o.releaseBrowsersLocked()
 		return
@@ -193,7 +196,9 @@ func (o *Olm) applyBlockPage(proxy *dns.DNSProxy) {
 	o.blockPageLastErr = ""
 
 	if o.blockPageServer != nil && o.blockPageProxy == proxy {
+		o.blockPageServer.SetInterceptor(o.aiGovHandler())
 		proxy.SetBlockPageActive(true)
+		proxy.SetInterceptActive(true)
 		return
 	}
 	o.stopBlockPageLocked()
@@ -211,10 +216,12 @@ func (o *Olm) applyBlockPage(proxy *dns.DNSProxy) {
 	}
 
 	srv := blockpage.NewServer(ca, proxy.PageBlocked, o.currentPageURL)
+	srv.SetInterceptor(o.aiGovHandler())
 	srv.Serve(httpLn, httpsLn)
 	o.blockPageServer = srv
 	o.blockPageProxy = proxy
 	proxy.SetBlockPageActive(true)
+	proxy.SetInterceptActive(true)
 	logger.Info("Block page server listening on %s", proxy.GetProxyIP())
 }
 
@@ -251,6 +258,7 @@ func (o *Olm) releaseBrowsersLocked() {
 func (o *Olm) stopBlockPageLocked() {
 	if o.blockPageProxy != nil {
 		o.blockPageProxy.SetBlockPageActive(false)
+		o.blockPageProxy.SetInterceptActive(false)
 	}
 	if o.blockPageServer != nil {
 		o.blockPageServer.Close()
@@ -267,11 +275,14 @@ func (o *Olm) currentPageURL() string {
 }
 
 // blockPageStatus reports the block page state for the local API, or nil
-// while the server sends no domains that get the page.
+// while the server sends no domains that get the page and no AI apps.
 func (o *Olm) blockPageStatus() *api.BlockPageStatus {
 	o.blocklistMu.Lock()
 	inUse := o.pageBlocklist.Len() > 0 && o.pageURL != ""
 	o.blocklistMu.Unlock()
+	// AI governance needs the same trusted CA, so the host app's trust flow
+	// (GET /blockpage/ca, POST /blockpage/recheck) applies to it too.
+	inUse = inUse || o.aiGovernanceInUse()
 	if !inUse {
 		return nil
 	}

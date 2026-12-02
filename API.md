@@ -170,12 +170,17 @@ Returns the current connection status, registration state, and peer information.
   - `holepunchConnected`: Whether holepunch connection is established
 - `networkSettings`: Current network configuration including tunnel IP
 - `dnsBlocked`: Number of DNS queries refused by the DNS blocklist since the tunnel started (omitted when zero)
-- `blockPage`: Block page state, present only while the server sends domains that get a block page
+- `blockPage`: Block page state, present only while the server sends domains that get a block page or AI apps to govern (both need the same trusted certificate)
   - `active`: Whether browsers opening those domains are redirected to the block page. When false, their lookups fail like other blocked domains.
   - `trusted`: Whether the system trusts this device's block page certificate authority, which HTTPS block pages need
   - `caPath`: Path of the CA certificate, for installing it by hand or with MDM
   - `error`: Why the block page is off, if it is
   - `needsTrust`: The CA exists but the system does not trust it yet (omitted when false). A host app can install it with `GET /blockpage/ca`, then call `POST /blockpage/recheck`.
+- `aiGovernance`: AI app governance state, present only while the server sends a policy naming AI apps
+  - `active`: Whether governed apps' traffic goes through olm's proxy. When false, AI apps work ungoverned.
+  - `apps`: Number of apps the policy names
+  - `policyVersion`: Identifies the policy in effect
+  - `error`: Why governance is not active, if it is not
 
 **Error Responses:**
 - `405 Method Not Allowed` - Non-GET requests
@@ -209,12 +214,12 @@ Switches to a different organization while maintaining the connection.
 **Request Body:**
 ```json
 {
-  "orgId": "string"
+  "org_id": "string"
 }
 ```
 
 **Required Fields:**
-- `orgId`: The organization ID to switch to
+- `org_id`: The organization ID to switch to
 
 **Response:**
 - **Status Code:** `200 OK`
@@ -228,7 +233,7 @@ Switches to a different organization while maintaining the connection.
 
 **Error Responses:**
 - `405 Method Not Allowed` - Non-POST requests
-- `400 Bad Request` - Invalid JSON or missing orgId field
+- `400 Bad Request` - Invalid JSON or missing org_id field
 - `500 Internal Server Error` - Org switch failed
 
 ---
@@ -410,7 +415,7 @@ curl http://localhost:9452/status
 ```bash
 curl -X POST http://localhost:9452/switch-org \
   -H "Content-Type: application/json" \
-  -d '{"orgId": "org_456"}'
+  -d '{"org_id": "org_456"}'
 ```
 
 ### Disconnect from server

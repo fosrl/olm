@@ -10,17 +10,28 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
+// Interceptor handles requests for hosts that are not blocked but proxied,
+// such as AI apps under governance. The server mints certificates for the
+// hosts it Serves and hands their requests to it.
+type Interceptor interface {
+	http.Handler
+	Serves(host string) bool
+}
+
 // Server answers browsers that opened a blocked domain. Both the plain HTTP
 // and the TLS listener redirect to the block page with the domain in the query
-// string. Requests for names that are not blocked get a 404, and TLS
-// handshakes for them fail, so the server never vouches for other names.
+// string. Requests for hosts the Interceptor serves go to it instead. Requests
+// for any other name get a 404, and TLS handshakes for them fail, so the server
+// never vouches for other names.
 type Server struct {
-	ca      *CA
-	allow   func(host string) bool
-	pageURL func() string
+	ca          *CA
+	allow       func(host string) bool
+	pageURL     func() string
+	interceptor atomic.Pointer[Interceptor]
 
 	mu      sync.Mutex
 	servers []*http.Server
@@ -31,6 +42,25 @@ type Server struct {
 // redirect to, without the domain parameter.
 func NewServer(ca *CA, allow func(host string) bool, pageURL func() string) *Server {
 	return &Server{ca: ca, allow: allow, pageURL: pageURL}
+}
+
+// SetInterceptor sets the handler for proxied hosts; nil removes it.
+func (s *Server) SetInterceptor(i Interceptor) {
+	if i == nil {
+		s.interceptor.Store(nil)
+		return
+	}
+	s.interceptor.Store(&i)
+}
+
+// intercepted returns the interceptor when it serves host and host does not
+// get the block page, which wins.
+func (s *Server) intercepted(host string) Interceptor {
+	p := s.interceptor.Load()
+	if p == nil || s.allow(host) || !(*p).Serves(host) {
+		return nil
+	}
+	return *p
 }
 
 // Serve starts serving plain HTTP on httpLn and HTTPS on httpsLn in the
@@ -48,8 +78,9 @@ func (s *Server) start(ln net.Listener) {
 	srv := &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      10 * time.Second,
-		IdleTimeout:       30 * time.Second,
+		// No WriteTimeout: proxied AI responses stream for minutes. Block
+		// page replies are a few hundred bytes.
+		IdleTimeout: 90 * time.Second,
 		// Apps that pin certificates fail every handshake; don't log each one.
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
@@ -79,19 +110,40 @@ func (s *Server) tlsConfig() *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"http/1.1"},
-		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		// Proxied hosts also offer HTTP/2, which gRPC clients need and
+		// everything else is faster with. The block page stays on HTTP/1.1.
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
 			host := normalizeHost(hello.ServerName)
-			if host == "" || !s.allow(host) {
+			if host == "" {
 				return nil, fmt.Errorf("no certificate for %q", hello.ServerName)
 			}
-			return s.ca.Leaf(host)
+			protos := []string{"http/1.1"}
+			if s.intercepted(host) != nil {
+				protos = []string{"h2", "http/1.1"}
+			} else if !s.allow(host) {
+				return nil, fmt.Errorf("no certificate for %q", hello.ServerName)
+			}
+			leaf, err := s.ca.Leaf(host)
+			if err != nil {
+				return nil, err
+			}
+			return &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				NextProtos:   protos,
+				Certificates: []tls.Certificate{*leaf},
+			}, nil
 		},
 	}
 }
 
-// ServeHTTP redirects a request for a blocked host to the block page.
+// ServeHTTP redirects a request for a blocked host to the block page and
+// hands requests for intercepted hosts to the interceptor.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	host := normalizeHost(r.Host)
+	if i := s.intercepted(host); i != nil {
+		i.ServeHTTP(w, r)
+		return
+	}
 	if host == "" || !s.allow(host) {
 		http.NotFound(w, r)
 		return

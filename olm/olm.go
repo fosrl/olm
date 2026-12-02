@@ -25,6 +25,7 @@ import (
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/network"
 	"github.com/fosrl/newt/util"
+	"github.com/fosrl/olm/aigov"
 	"github.com/fosrl/olm/api"
 	"github.com/fosrl/olm/blockpage"
 	olmDevice "github.com/fosrl/olm/device"
@@ -79,6 +80,13 @@ type Olm struct {
 	blockPageServer  *blockpage.Server
 	blockPageProxy   *dns.DNSProxy
 	blockPageLastErr string
+	// aiPolicy is the latest AI governance policy (nil when none) and
+	// aiHandler the proxy that enforces it, created on first use and kept
+	// for the life of the Olm. Guarded by aiMu.
+	aiMu        sync.Mutex
+	aiPolicy    *aigov.Policy
+	aiHandler   *aigov.Handler
+	aiLogEvents bool
 	// pendingSystemDNS holds a SetSystemDNS report received before dnsMonitor exists
 	// (e.g. Android/iOS push a value while the tunnel is still starting up), so it
 	// isn't silently dropped. Drained into dnsMonitor as soon as StartTunnel creates it.
@@ -726,6 +734,10 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 	// again whenever the user's effective blocklist changes.
 	o.websocket.RegisterHandler("olm/dns/blocklist", o.handleDNSBlocklist)
 
+	// Handler for the AI apps the user's roles block or regulate, sent after
+	// registration and whenever that changes.
+	o.websocket.RegisterHandler("olm/ai/policy", o.handleAIPolicy)
+
 	o.websocket.RegisterHandler("olm/ping/exitNodes", func(msg websocket.WSMessage) {
 		logger.Debug("Received exit node ping request")
 
@@ -1081,6 +1093,7 @@ func (o *Olm) Close() {
 	o.stopBlockPage()
 	o.apiServer.SetDNSBlockedProvider(nil)
 	o.clearDNSBlocklist()
+	o.clearAIGovernance()
 
 	// Close MiddleDevice first - this closes the TUN and signals the closed channel
 	// This unblocks the pump goroutine and allows WireGuard's TUN reader to exit

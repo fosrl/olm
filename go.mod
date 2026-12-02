@@ -8,6 +8,7 @@ require (
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/google/nftables v0.3.0
 	github.com/gorilla/websocket v1.5.3
+	github.com/klauspost/compress v1.15.9
 	github.com/miekg/dns v1.1.73
 	golang.org/x/net v0.60.0
 	golang.org/x/sys v0.49.0
