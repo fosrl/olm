@@ -221,3 +221,33 @@ func TestHostInstallsTrust(t *testing.T) {
 		t.Error("the CA must be available for the host app to install")
 	}
 }
+
+// On macOS the app can write a new CA into the directory while olm runs with
+// an older, untrusted one. Prepare must pick up the new one.
+func TestPrepareReloadsReplacedCA(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManager(dir)
+	m.SetHostInstallsTrust(true)
+	if _, err := m.Prepare(); !errors.Is(err, ErrAwaitingHostTrust) {
+		t.Fatalf("Prepare error = %v, want ErrAwaitingHostTrust", err)
+	}
+	before := m.CertPEM()
+
+	cert, key, err := generateCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCA(dir, cert, key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Prepare(); !errors.Is(err, ErrAwaitingHostTrust) {
+		t.Fatalf("Prepare error = %v, want ErrAwaitingHostTrust", err)
+	}
+	after := m.CertPEM()
+	if string(after) == string(before) {
+		t.Fatal("Prepare kept the old CA after a new one was written to its directory")
+	}
+	if !m.ca.cert.Equal(cert) {
+		t.Error("Prepare did not switch to the CA on disk")
+	}
+}

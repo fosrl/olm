@@ -1,6 +1,7 @@
 package blockpage
 
 import (
+	"bytes"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -110,6 +111,8 @@ func (m *Manager) prepareLocked() (*CA, error) {
 			logger.Info("Replaced block page CA that expires %s", replaced.NotAfter.Format(time.DateOnly))
 		}
 		m.ca = ca
+	} else if !m.trusted {
+		m.reloadFromDiskLocked()
 	}
 
 	if trustedBySystem(m.ca) {
@@ -142,6 +145,23 @@ func (m *Manager) prepareLocked() (*CA, error) {
 	logger.Info("Block page CA is trusted")
 	m.syncBrowsersLocked()
 	return m.ca, nil
+}
+
+// reloadFromDiskLocked switches to the CA in dir when it is no longer the one
+// in memory. On macOS the app can create the CA itself during setup, and does
+// that while olm may already be running with an older, untrusted one. A
+// missing or unreadable CA keeps the one in memory.
+func (m *Manager) reloadFromDiskLocked() {
+	cert, key, err := readCA(m.dir)
+	if err != nil || bytes.Equal(cert.Raw, m.ca.cert.Raw) || time.Until(cert.NotAfter) <= caRenewBefore {
+		return
+	}
+	ca, _, err := newCA(cert, key)
+	if err != nil {
+		return
+	}
+	logger.Info("Block page CA changed on disk, using the new one")
+	m.ca = ca
 }
 
 // syncBrowsersLocked adds the CA to the policies of browsers that ignore the

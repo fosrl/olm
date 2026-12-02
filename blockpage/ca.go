@@ -38,7 +38,9 @@ const (
 	caCommonName   = "Pangolin Block Page CA"
 	caOrganization = "Pangolin"
 
-	caValidity = 5 * 365 * 24 * time.Hour
+	// Long enough that nobody has to replace it in practice. Leaves are what
+	// browsers limit, and those last a week.
+	caValidity = 20 * 365 * 24 * time.Hour
 	// A CA closer than this to expiring is replaced.
 	caRenewBefore = 30 * 24 * time.Hour
 
