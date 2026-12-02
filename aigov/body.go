@@ -73,8 +73,8 @@ func decodeBody(encoding string, body []byte) ([]byte, error) {
 // is body itself when nothing was redacted.
 func (g *compiledGuardrails) inspectBody(body []byte, v *Verdict) []byte {
 	if looksLikeJSON(body) && json.Valid(body) {
-		out, changed := rewriteJSONStrings(body, func(s string) (string, bool) {
-			return g.inspect(s, v, true)
+		out, changed := rewriteJSONStringsSkipping(body, harnessRanges(body), func(s string) (string, bool) {
+			return g.inspectUserText(s, v, true)
 		})
 		if changed {
 			return out
@@ -94,11 +94,21 @@ func looksLikeJSON(b []byte) bool {
 // (object keys are left alone) and splices in the strings fn changes. All
 // other bytes are kept as they were, so key order and formatting survive.
 func rewriteJSONStrings(doc []byte, fn func(string) (string, bool)) ([]byte, bool) {
+	return rewriteJSONStringsSkipping(doc, nil, fn)
+}
+
+// rewriteJSONStringsSkipping is rewriteJSONStrings that leaves alone the
+// strings inside skip, byte ranges [start, end) in document order.
+func rewriteJSONStringsSkipping(doc []byte, skip [][2]int, fn func(string) (string, bool)) ([]byte, bool) {
 	var out []byte
 	last := 0
 	changed := false
 	for i := 0; i < len(doc); i++ {
 		if doc[i] != '"' {
+			continue
+		}
+		if k := skipEnd(skip, i); k > 0 {
+			i = k - 1
 			continue
 		}
 		end := endOfJSONString(doc, i)
@@ -133,6 +143,16 @@ func rewriteJSONStrings(doc []byte, fn func(string) (string, bool)) ([]byte, boo
 	}
 	out = append(out, doc[last:]...)
 	return out, true
+}
+
+// skipEnd returns the end of the range in skip that contains i, or 0.
+func skipEnd(skip [][2]int, i int) int {
+	for _, r := range skip {
+		if i >= r[0] && i < r[1] {
+			return r[1]
+		}
+	}
+	return 0
 }
 
 // endOfJSONString returns the index just past the string literal that starts

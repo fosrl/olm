@@ -34,11 +34,11 @@ func (g *compiledGuardrails) inspectRequestBody(contentType string, body []byte,
 func (g *compiledGuardrails) inspectValue(s string, v *Verdict, canRedact bool) (string, bool) {
 	if looksLikeJSON([]byte(s)) && json.Valid([]byte(s)) {
 		out, changed := rewriteJSONStrings([]byte(s), func(str string) (string, bool) {
-			return g.inspect(str, v, canRedact)
+			return g.inspectUserText(str, v, canRedact)
 		})
 		return string(out), changed
 	}
-	return g.inspect(s, v, canRedact)
+	return g.inspectUserText(s, v, canRedact)
 }
 
 // inspectForm checks each value of a URL-encoded form (where "@" arrives as
