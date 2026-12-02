@@ -133,3 +133,45 @@ func TestConnectClientsGetConnectErrors(t *testing.T) {
 		t.Errorf("body = %s", rec.Body.String())
 	}
 }
+
+func TestCardRuleOnlyMatchesCardNumbers(t *testing.T) {
+	card := RegexRule{Name: "Credit card number", EntityType: "CREDIT_CARD", Action: GuardrailRedact,
+		RedactionStrategy: "replace", Pattern: `\b\d(?:[ -]?\d){12,18}\b`, Validate: "card"}
+	g, problems := compileGuardrails(&Guardrails{Regex: []RegexRule{card}})
+	if len(problems) > 0 {
+		t.Fatal(problems)
+	}
+	for _, number := range []string{
+		"4111 1111 1111 1111", "4111-1111-1111-1111", "5555555555554444",
+		"378282246310005", "6011111111111117",
+	} {
+		var v Verdict
+		out, _ := g.inspect("card "+number+" please", &v, true)
+		if out != "card [CREDIT_CARD] please" {
+			t.Errorf("%s: got %q", number, out)
+		}
+	}
+	for _, notCard := range []string{
+		"1796241732000",       // millisecond timestamp
+		"4111 1111 1111 1112", // fails Luhn
+		"9999999999999995",    // passes Luhn, no network starts with 9
+		"0000000000000000",
+	} {
+		var v Verdict
+		if out, _ := g.inspect("id "+notCard, &v, true); out != "id "+notCard || v.Matched() {
+			t.Errorf("%s: got %q, verdict %+v", notCard, out, v)
+		}
+	}
+}
+
+// Without validate the same pattern matches any long number, as a custom rule
+// should.
+func TestCardCheckOnlyAppliesWhenAsked(t *testing.T) {
+	g, _ := compileGuardrails(&Guardrails{Regex: []RegexRule{{Name: "digits", Action: GuardrailDetect,
+		Pattern: `\b(?:\d[ -]?){13,19}\b`, EntityType: "CREDIT_CARD"}}})
+	var v Verdict
+	g.inspect("id 1796241732000", &v, true)
+	if len(v.Detected) != 1 {
+		t.Errorf("verdict = %+v, want the timestamp detected", v)
+	}
+}

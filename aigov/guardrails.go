@@ -137,6 +137,9 @@ func (g *compiledGuardrails) findings(s string) []finding {
 			if _, ok := r.allowed[strings.ToLower(m)]; ok {
 				continue
 			}
+			if r.Validate == validateCard && !isCardNumber(m) {
+				continue
+			}
 			out = append(out, finding{
 				rule:        r.Name,
 				action:      r.Action,
@@ -225,4 +228,41 @@ func redaction(entityType, strategy, match string) string {
 	default:
 		return "[" + label + "]"
 	}
+}
+
+// validateCard marks card number rules (Pangolin's credit card detector).
+// Their matches only count when they could be a real card number, so long
+// IDs and timestamps that the pattern also matches are left alone.
+const validateCard = "card"
+
+// isCardNumber reports whether s, ignoring spaces and dashes, is 13 to 19
+// digits that start like a card network's numbers (2 to 6: Mastercard, Amex,
+// Diners, JCB, Visa, Discover, UnionPay) and pass the Luhn checksum.
+// Millisecond timestamps start with 1, so the prefix check rules them out.
+func isCardNumber(s string) bool {
+	digits := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c >= '0' && c <= '9':
+			digits = append(digits, c-'0')
+		case c == ' ' || c == '-':
+		default:
+			return false
+		}
+	}
+	if len(digits) < 13 || len(digits) > 19 || digits[0] < 2 || digits[0] > 6 {
+		return false
+	}
+	sum := 0
+	for i := range digits {
+		d := int(digits[len(digits)-1-i])
+		if i%2 == 1 {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+	}
+	return sum%10 == 0
 }

@@ -101,6 +101,9 @@ type RegexRule struct {
 	EntityType string `json:"entityType"`
 	// AllowedValues are whole matches (case-insensitive) that are let through.
 	AllowedValues []string `json:"allowedValues"`
+	// Validate is an extra check on each match: "card" keeps only numbers
+	// that could be a payment card (see isCardNumber).
+	Validate string `json:"validate,omitempty"`
 }
 
 // Upstream sends some of an app's provider API requests to the org's AI
