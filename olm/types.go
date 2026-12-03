@@ -100,6 +100,12 @@ type OlmConfig struct {
 	OnAuthError  func(statusCode int, message string) // Called when auth fails (401/403)
 	OnOlmError   func(code string, message string)    // Called when registration fails
 	OnExit       func()                               // Called when exit is requested via API
+	// OnRestart is called when the server asks the client to restart its
+	// connection (olm/restart). Hosts that hand olm a TUN file descriptor
+	// must set it and restart the tunnel themselves, since olm cannot get a
+	// new descriptor. When unset, olm restarts in-process if it owns its TUN
+	// device and ignores the request otherwise.
+	OnRestart func()
 
 	// DNS watchdog (optional). When WatchdogSubcommand is non-empty, the
 	// olm package will spawn an external watchdog subprocess after a DNS
@@ -115,6 +121,22 @@ type OlmConfig struct {
 	WatchdogExecutable string
 	WatchdogSubcommand []string
 	WatchdogLogFile    string
+
+	// BlockPageDir is where olm keeps the certificate authority it creates
+	// to show the block page for blocked HTTPS sites. Empty uses
+	// blockpage.DefaultDir(), which is empty (no HTTPS block pages) on
+	// platforms where olm cannot add a trusted root itself, and when not
+	// running as root.
+	BlockPageDir string
+	// DisableBlockPage turns the block page off: blocked domains always fail
+	// to resolve, and no CA is created or added to the trust store.
+	DisableBlockPage bool
+	// BlockPageTrustByHost leaves adding the CA to the trust store to the
+	// host app, for where olm cannot get the user's approval itself (the
+	// macOS system extension). olm only checks whether the CA is trusted;
+	// the status API reports needsTrust, and the app fetches the CA from
+	// GET /blockpage/ca, installs it, then calls POST /blockpage/recheck.
+	BlockPageTrustByHost bool
 }
 
 type TunnelConfig struct {

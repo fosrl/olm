@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fosrl/newt/bind"
@@ -25,6 +26,7 @@ import (
 	"github.com/fosrl/newt/network"
 	"github.com/fosrl/newt/util"
 	"github.com/fosrl/olm/api"
+	"github.com/fosrl/olm/blockpage"
 	olmDevice "github.com/fosrl/olm/device"
 	"github.com/fosrl/olm/dns"
 	dnsOverride "github.com/fosrl/olm/dns/override"
@@ -51,6 +53,32 @@ type Olm struct {
 
 	dnsProxy   *dns.DNSProxy
 	dnsMonitor *dns.SystemDNSMonitor
+	// blocklist is the latest DNS blocklist pushed by the server (nil when none).
+	// It is kept here, not just on the proxy, because it can arrive before the
+	// proxy exists and is applied to it once it does. blocklistSeq orders pushes
+	// so a slow decode of an older one can't overwrite a newer one.
+	blocklistMu sync.Mutex
+	blocklist   *dns.Blocklist
+	// queryLogEnabled is whether the server wants DNS queries reported.
+	queryLogEnabled bool
+	blocklistSeq    atomic.Uint64
+	// pageBlocklist holds the blocked domains that get the block page at
+	// pageURL instead of a failed lookup. Guarded by blocklistMu.
+	pageBlocklist *dns.Blocklist
+	pageURL       string
+	// allowBlocklist holds allowed domains that override both lists above.
+	// Guarded by blocklistMu.
+	allowBlocklist *dns.Blocklist
+	// blockPage owns this device's block page CA, created on first use.
+	// blockPageServer serves the redirect to the block page on
+	// blockPageProxy's address. Guarded by blockPageMu, which can be held for
+	// seconds while the CA is added to the trust store; never take
+	// blocklistMu while holding it.
+	blockPageMu      sync.Mutex
+	blockPage        *blockpage.Manager
+	blockPageServer  *blockpage.Server
+	blockPageProxy   *dns.DNSProxy
+	blockPageLastErr string
 	// pendingSystemDNS holds a SetSystemDNS report received before dnsMonitor exists
 	// (e.g. Android/iOS push a value while the tunnel is still starting up), so it
 	// isn't silently dropped. Drained into dnsMonitor as soon as StartTunnel creates it.
@@ -122,6 +150,11 @@ type Olm struct {
 
 	olmConfig    OlmConfig
 	tunnelConfig TunnelConfig
+	// startConfig is the config the tunnel was last started with, before olm
+	// filled in detected DNS servers and the real interface name. Restarts
+	// and org switches start from it so detected values are not mistaken for
+	// configured ones.
+	startConfig TunnelConfig
 
 	// Metadata to send alongside pings
 	fingerprint map[string]any
@@ -506,6 +539,7 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 
 	o.tunnelRunning = true // Also set it here in case it is called externally
 	o.tunnelConfig = config
+	o.startConfig = config
 	network.PreferLocalRoutes = config.PreferLocalRoutes
 
 	// Determine whether the system DNS monitor should also manage UpstreamDNS.
@@ -652,6 +686,7 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 	o.websocket.RegisterHandler("olm/wg/connect", o.handleConnect)
 	o.websocket.RegisterHandler("olm/error", o.handleOlmError)
 	o.websocket.RegisterHandler("olm/terminate", o.handleTerminate)
+	o.websocket.RegisterHandler("olm/restart", o.handleRestart)
 
 	// Handlers for managing peers
 	o.websocket.RegisterHandler("olm/wg/peer/add", o.handleWgPeerAdd)
@@ -686,6 +721,10 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 	// tunnel DNS, override DNS, match domains) after registration, mirroring the
 	// DNSConfig field sent on the initial "olm/wg/connect" message.
 	o.websocket.RegisterHandler("olm/wg/dns/update", o.handleDNSConfigUpdate)
+
+	// Handler for the DNS blocklist the server sends after registration and
+	// again whenever the user's effective blocklist changes.
+	o.websocket.RegisterHandler("olm/dns/blocklist", o.handleDNSBlocklist)
 
 	o.websocket.RegisterHandler("olm/ping/exitNodes", func(msg websocket.WSMessage) {
 		logger.Debug("Received exit node ping request")
@@ -1038,6 +1077,10 @@ func (o *Olm) Close() {
 		o.dnsProxy.Stop()
 		o.dnsProxy = nil
 	}
+	// After the proxy, so a block page update still in flight sees it stopped.
+	o.stopBlockPage()
+	o.apiServer.SetDNSBlockedProvider(nil)
+	o.clearDNSBlocklist()
 
 	// Close MiddleDevice first - this closes the TUN and signals the closed channel
 	// This unblocks the pump goroutine and allows WireGuard's TUN reader to exit
@@ -1163,10 +1206,40 @@ func (o *Olm) SwitchOrg(orgID string) error {
 
 	o.tunnelConfig.OrgID = orgID
 
-	// Restart the tunnel with the same config but new org ID
-	go o.StartTunnel(o.tunnelConfig)
+	// Restart the tunnel with the same config but new org ID. Start from the
+	// config as originally given: o.tunnelConfig holds detected DNS servers,
+	// which StartTunnel would otherwise treat as statically configured.
+	cfg := o.startConfig
+	cfg.OrgID = orgID
+	go o.StartTunnel(cfg)
 
 	return nil
+}
+
+// RestartTunnelConfig returns the config to restart the tunnel with: the one
+// it was last started with, updated with the current gateway selection and
+// device metadata, and using fileDescriptorTun as the TUN device (0 to let
+// olm create its own). Call it before StopTunnel, which clears the gateway
+// status this reads.
+func (o *Olm) RestartTunnelConfig(fileDescriptorTun uint32) TunnelConfig {
+	cfg := o.startConfig
+	cfg.FileDescriptorTun = fileDescriptorTun
+
+	status := o.apiServer.GetStatus()
+	if status.GatewayActive {
+		cfg.GatewaySiteResourceId = status.GatewaySiteResourceId
+		cfg.GatewaySiteIds = append([]int(nil), status.GatewaySiteIds...)
+	} else {
+		cfg.GatewaySiteResourceId = 0
+		cfg.GatewaySiteIds = nil
+	}
+
+	o.metaMu.Lock()
+	cfg.InitialFingerprint = o.fingerprint
+	cfg.InitialPostures = o.postures
+	o.metaMu.Unlock()
+
+	return cfg
 }
 
 func (o *Olm) SetFingerprint(data map[string]any) {

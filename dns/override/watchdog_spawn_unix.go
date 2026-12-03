@@ -12,31 +12,6 @@ import (
 	"github.com/fosrl/newt/logger"
 )
 
-// SpawnWatchdogConfig captures the inputs needed to launch the external
-// watchdog subprocess that monitors the calling olm process and forces a
-// DNS reset if the parent dies before restoring DNS.
-type SpawnWatchdogConfig struct {
-	// Executable is the path to the binary that will host the watchdog
-	// (typically os.Executable()). The binary must understand the
-	// watchdog subcommand layout described below.
-	Executable string
-
-	// Subcommand is the argv prefix the binary uses to enter watchdog
-	// mode (e.g., []string{"watchdog"} or []string{"dns", "watchdog"}).
-	Subcommand []string
-
-	// InterfaceName is the WireGuard interface whose DNS override should
-	// be reset if the parent dies.
-	InterfaceName string
-
-	// SocketPath is the parent's olm API socket path (may be empty).
-	SocketPath string
-
-	// LogFile, if non-empty, is the path the watchdog writes its stdout
-	// and stderr to. If empty, /dev/null is used.
-	LogFile string
-}
-
 // SpawnWatchdog launches the watchdog subprocess in a detached process group
 // so that it survives the death of the parent. The returned *exec.Cmd is the
 // handle the parent should call StopWatchdog on during clean shutdown.
