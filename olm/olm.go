@@ -31,6 +31,7 @@ import (
 	"github.com/fosrl/olm/dns"
 	dnsOverride "github.com/fosrl/olm/dns/override"
 	"github.com/fosrl/olm/peers"
+	"github.com/fosrl/olm/peers/monitor"
 	"github.com/fosrl/olm/subnetrouter"
 	"github.com/fosrl/olm/websocket"
 	"golang.zx2c4.com/wireguard/device"
@@ -169,10 +170,20 @@ type Olm struct {
 	stopPingRequest    func()
 	pendingPingChainId string
 
-	stopPeerSends   map[string]func()
+	stopPeerSends   map[string]peerSender
 	stopPeerInits   map[string]func()
 	jitPendingSites map[int]string // siteId -> chainId for in-flight JIT requests
 	peerSendMu      sync.Mutex
+
+	// peerAddBatch sends the olm/wg/server/peer/add requests a sync makes for
+	// new sites, as one message per burst instead of one retrying sender per
+	// site. Created with the websocket client in StartTunnel.
+	peerAddBatch *monitor.SiteBatchSender
+
+	// Hole punch triggers are coalesced (see triggerHolePunch).
+	holePunchTriggerMu      sync.Mutex
+	holePunchTriggerRunning bool
+	holePunchTriggerAgain   bool
 
 	// WaitGroup to track tunnel lifecycle
 	tunnelWg sync.WaitGroup
@@ -328,7 +339,7 @@ func Init(ctx context.Context, config OlmConfig) (*Olm, error) {
 		olmCtx:                 ctx,
 		apiServer:              apiServer,
 		olmConfig:              config,
-		stopPeerSends:          make(map[string]func()),
+		stopPeerSends:          make(map[string]peerSender),
 		stopPeerInits:          make(map[string]func()),
 		jitPendingSites:        make(map[int]string),
 		hpBypassEndpoints:      make(map[string]bool),
@@ -676,6 +687,11 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 		return
 	}
 
+	o.peerSendMu.Lock()
+	o.peerAddBatch.Close()
+	o.peerAddBatch = monitor.NewSiteBatchSender(o.websocket, "olm/wg/server/peer/add", o.websocket.SupportsBatchedPeerAdd)
+	o.peerSendMu.Unlock()
+
 	// Create shared UDP socket and holepunch manager
 	if err := o.initTunnelInfo(id); err != nil {
 		logger.Error("%v", err)
@@ -778,6 +794,7 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 			"fingerprint":  o.fingerprint,
 			"postures":     o.postures,
 			"pingResults":  pingResults,
+			"disableJit":   config.DisableJIT,
 			"chainId":      generateChainId(), // use a random chainId for registration updates - it won't be used for cancellation since registration is a one-time message but for tracking the session
 		}, 2*time.Second, 20) // after 18 tries on the server side we send the error so dont change this without changing that
 	})
@@ -836,6 +853,7 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 				"fingerprint":         o.fingerprint,
 				"postures":            o.postures,
 				"backwardsCompatible": true,
+				"disableJit":          config.DisableJIT,
 				"chainId":             bcChainId,
 			}); err != nil {
 				logger.Error("Failed to send registration message: %v", err)
@@ -983,13 +1001,15 @@ func (o *Olm) Close() {
 		}
 	}
 	o.stopPeerInits = make(map[string]func())
-	for _, stop := range o.stopPeerSends {
-		if stop != nil {
-			stop()
+	for _, sender := range o.stopPeerSends {
+		if sender.stop != nil {
+			sender.stop()
 		}
 	}
-	o.stopPeerSends = make(map[string]func())
+	o.stopPeerSends = make(map[string]peerSender)
 	o.jitPendingSites = make(map[int]string)
+	o.peerAddBatch.Close()
+	o.peerAddBatch = nil
 	o.peerSendMu.Unlock()
 
 	// send a disconnect message to the cloud to show disconnected

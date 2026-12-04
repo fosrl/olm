@@ -38,45 +38,62 @@ func (o *Olm) handleWgPeerAdd(msg websocket.WSMessage) {
 		return
 	}
 
-	var siteConfigMsg struct {
-		peers.SiteConfig
-		ChainId string `json:"chainId"`
+	// A server answering a batched olm/wg/server/peer/add sends every site in
+	// one message as a peers list; otherwise the message is a single site.
+	var addMsg struct {
+		Peers []peerAddData `json:"peers"`
 	}
-	if err := json.Unmarshal(jsonData, &siteConfigMsg); err != nil {
+	if err := json.Unmarshal(jsonData, &addMsg); err != nil {
 		logger.Error("Error unmarshaling add data: %v", err)
 		return
 	}
-
-	if siteConfigMsg.ChainId != "" {
-		o.peerSendMu.Lock()
-		if stop, ok := o.stopPeerSends[siteConfigMsg.ChainId]; ok {
-			stop()
-			delete(o.stopPeerSends, siteConfigMsg.ChainId)
+	if addMsg.Peers == nil {
+		var single peerAddData
+		if err := json.Unmarshal(jsonData, &single); err != nil {
+			logger.Error("Error unmarshaling add data: %v", err)
+			return
 		}
-		o.peerSendMu.Unlock()
+		addMsg.Peers = []peerAddData{single}
+	}
+
+	o.peerSendMu.Lock()
+	for _, p := range addMsg.Peers {
+		o.cancelPeerSendLocked(p.ChainId, p.SiteId)
+	}
+	o.peerSendMu.Unlock()
+
+	added := 0
+	for _, p := range addMsg.Peers {
+		if p.PublicKey == "" {
+			logger.Warn("Skipping add-peer for site %d (%s): no public key available (site may not be connected)", p.SiteId, p.Name)
+			continue
+		}
+
+		// Trigger a hole punch so that if the peer decides to relay we have
+		// already punched close to when we need it. Coalesced, so a batch
+		// of thousands of peers still sends one.
+		o.triggerHolePunch()
+
+		if err := pm.AddPeer(p.SiteConfig); err != nil {
+			logger.Error("Failed to add peer for site %d: %v", p.SiteId, err)
+			continue
+		}
+		added++
+	}
+
+	if len(addMsg.Peers) == 1 {
+		if added == 1 {
+			logger.Info("Successfully added peer for site %d", addMsg.Peers[0].SiteId)
+		}
 	} else {
-		// stop all of the stopPeerSends
-		o.peerSendMu.Lock()
-		for _, stop := range o.stopPeerSends {
-			stop()
-		}
-		o.stopPeerSends = make(map[string]func())
-		o.peerSendMu.Unlock()
+		logger.Info("Added %d of %d peers from batched add-peer message", added, len(addMsg.Peers))
 	}
+}
 
-	if siteConfigMsg.PublicKey == "" {
-		logger.Warn("Skipping add-peer for site %d (%s): no public key available (site may not be connected)", siteConfigMsg.SiteId, siteConfigMsg.Name)
-		return
-	}
-
-	_ = o.holePunchManager.TriggerHolePunch() // Trigger immediate hole punch attempt so that if the peer decides to relay we have already punched close to when we need it
-
-	if err := pm.AddPeer(siteConfigMsg.SiteConfig); err != nil {
-		logger.Error("Failed to add peer: %v", err)
-		return
-	}
-
-	logger.Info("Successfully added peer for site %d", siteConfigMsg.SiteId)
+// peerAddData is one site in an olm/wg/peer/add message.
+type peerAddData struct {
+	peers.SiteConfig
+	ChainId string `json:"chainId"`
 }
 
 func (o *Olm) handleWgPeerRemove(msg websocket.WSMessage) {
@@ -202,7 +219,7 @@ func (o *Olm) handleWgPeerUpdate(msg websocket.WSMessage) {
 	if updateData.Endpoint != "" && updateData.Endpoint != existingPeer.Endpoint {
 		logger.Info("Endpoint changed for site %d, triggering holepunch to refresh NAT mappings", updateData.SiteId)
 		if o.holePunchManager != nil {
-			_ = o.holePunchManager.TriggerHolePunch()
+			o.triggerHolePunch()
 			o.holePunchManager.ResetServerHolepunchInterval()
 		}
 	}
@@ -499,7 +516,7 @@ func (o *Olm) handleWgPeerHolepunchAddSite(msg websocket.WSMessage) {
 		logger.Debug("Exit node %s already in holepunch rotation", exitNode.Endpoint)
 	}
 
-	o.holePunchManager.TriggerHolePunch()             // Trigger immediate hole punch attempt
+	o.triggerHolePunch()                              // Trigger immediate hole punch attempt
 	o.holePunchManager.ResetServerHolepunchInterval() // start sending immediately again so we fill in the endpoint on the cloud
 
 	// Send handshake acknowledgment back to server with retry, keyed by chainId
@@ -512,7 +529,7 @@ func (o *Olm) handleWgPeerHolepunchAddSite(msg websocket.WSMessage) {
 		"siteId":  handshakeData.SiteId,
 		"chainId": chainId,
 	}, 2*time.Second, 10)
-	o.stopPeerSends[chainId] = stopFunc
+	o.stopPeerSends[chainId] = peerSender{stop: stopFunc, siteId: handshakeData.SiteId}
 	o.peerSendMu.Unlock()
 
 	logger.Info("Initiated handshake for site %d with exit node %s", handshakeData.SiteId, handshakeData.ExitNode.Endpoint)
@@ -559,9 +576,12 @@ func (o *Olm) handleCancelChain(msg websocket.WSMessage) {
 		}
 	}
 
-	if stop, ok := o.stopPeerSends[cancelData.ChainId]; ok {
-		stop()
+	if sender, ok := o.stopPeerSends[cancelData.ChainId]; ok {
+		sender.stop()
 		delete(o.stopPeerSends, cancelData.ChainId)
+		found = true
+	}
+	if o.peerAddBatch.Cancel(cancelData.ChainId) {
 		found = true
 	}
 

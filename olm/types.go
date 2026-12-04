@@ -192,6 +192,14 @@ type TunnelConfig struct {
 
 	DisableRelay bool
 
+	// DisableJIT asks the server to send every site in the initial connect
+	// message instead of switching to just-in-time mode, where sites are
+	// connected one at a time as their resources are resolved. The server
+	// uses JIT mode once a client has more sites than the org's JIT limit;
+	// a client doing batch work across thousands of sites needs them all
+	// up front. Defaults to false.
+	DisableJIT bool
+
 	// PreferLocalRoutes, when enabled, adds tunnel routes with an explicit
 	// high metric/priority so that an overlapping local/connected route to
 	// the same destination always takes precedence over the VPN route,

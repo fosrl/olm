@@ -12,6 +12,11 @@ import (
 // messages one at a time.
 const minBatchedSiteMessagesVersion = "1.24.0"
 
+// minBatchedPeerAddVersion is the first pangolin server version that understands the
+// batched siteIds/chainIds form of olm/wg/server/peer/add and answers it with one
+// olm/wg/peer/add message carrying a peers list.
+const minBatchedPeerAddVersion = "1.28.0"
+
 // SupportsBatchedSiteMessages reports whether the server we're connected to is new enough
 // to understand batched relay/unrelay/local/unlocal messages, based on the serverVersion
 // returned in the last token exchange.
@@ -28,12 +33,22 @@ func (c *Client) ServerVersion() string {
 }
 
 func supportsBatchedSiteMessages(serverVersion string) bool {
+	return serverVersionAtLeast(serverVersion, minBatchedSiteMessagesVersion)
+}
+
+// SupportsBatchedPeerAdd reports whether the server we're connected to understands the
+// batched form of olm/wg/server/peer/add (see minBatchedPeerAddVersion).
+func (c *Client) SupportsBatchedPeerAdd() bool {
+	return serverVersionAtLeast(c.ServerVersion(), minBatchedPeerAddVersion)
+}
+
+func serverVersionAtLeast(serverVersion, minVersion string) bool {
 	if serverVersion == "" {
 		// Unknown server version: assume it predates batching rather than risk sending a
 		// format an old server can't parse.
 		return false
 	}
-	return compareVersions(baseVersion(serverVersion), minBatchedSiteMessagesVersion) >= 0
+	return compareVersions(baseVersion(serverVersion), minVersion) >= 0
 }
 
 // baseVersion strips any "-suffix" build metadata (e.g. "1.24.0-s.5" -> "1.24.0").

@@ -97,6 +97,10 @@ type PeerManager struct {
 	routeOptimizerStop chan struct{}
 	optimizerTrigger   chan struct{}
 
+	// rapidTestSem bounds how many performRapidInitialTest runs probe at once
+	// (see rapidTestConcurrency).
+	rapidTestSem chan struct{}
+
 	// lastOwnerChange tracks, per allowed-IP CIDR, when ownership was last transferred.
 	// Used to enforce a cooldown so routes don't flap between two similarly-performing sites.
 	lastOwnerChange map[string]time.Time
@@ -202,6 +206,7 @@ func NewPeerManager(config PeerManagerConfig) *PeerManager {
 		gatewaySiteIds:                    make(map[int]bool),
 		gatewayExcludedIPs:                make(map[string]int),
 		gatewayExtraEndpoints:             make(map[string]bool),
+		rapidTestSem:                      make(chan struct{}, rapidTestConcurrency),
 	}
 
 	// Create the peer monitor
@@ -1814,6 +1819,12 @@ endpoint=%s:%d`, util.FixKey(peer.PublicKey), formattedEndpoint, relayPort)
 	logger.Info("Adjusted peer %d to point to relay!\n", siteId)
 }
 
+// rapidTestConcurrency is how many newly added peers performRapidInitialTest
+// probes at once. Each test takes up to ~3s when the site is unreachable, so
+// 64 at a time settles 3000 sites in about two minutes in the worst case and
+// much faster when the sites answer.
+const rapidTestConcurrency = 64
+
 // performRapidInitialTest performs a rapid holepunch test for a newly added peer.
 // It races a test of the public endpoint against a test of the local candidate endpoints
 // (if any) and waits for both to finish before acting, so we never request relay only to
@@ -1823,6 +1834,22 @@ endpoint=%s:%d`, util.FixKey(peer.PublicKey), formattedEndpoint, relayPort)
 // at the public endpoint (set synchronously in AddPeer), so this just settles the peer onto
 // its steady-state connection within ~1-2 seconds.
 func (pm *PeerManager) performRapidInitialTest(siteId int, endpoint string, localEndpoints []string) {
+	// When the server sends thousands of sites at once (JIT mode disabled),
+	// every AddPeer starts one of these at the same moment. Running them all
+	// together would flood the shared WireGuard socket with test packets,
+	// replies would be dropped, and healthy sites would be relayed.
+	pm.rapidTestSem <- struct{}{}
+	defer func() { <-pm.rapidTestSem }()
+
+	// The site may have been removed, or the tunnel closed, while this test
+	// waited for a slot.
+	pm.mu.RLock()
+	_, stillPeer := pm.peers[siteId]
+	pm.mu.RUnlock()
+	if !stillPeer {
+		return
+	}
+
 	// Snapshot the monitor once under lock and use only the local copy from here on -
 	// pm.peerMonitor can be concurrently nil'd out by Close()/Stop() (e.g. the tunnel
 	// tears down right after a peer was added), and re-reading the field later in this

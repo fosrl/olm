@@ -279,6 +279,7 @@ func runOlmMainWithArgs(ctx context.Context, cancel context.CancelFunc, signalCt
 			OrgID:                             config.OrgID,
 			OverrideDNS:                       config.OverrideDNS,
 			DisableRelay:                      config.DisableRelay,
+			DisableJIT:                        config.DisableJIT,
 			PreferLocalRoutes:                 config.PreferLocalRoutes,
 			SubnetRouter:                      config.SubnetRouter,
 			DisableRoutesAndAliasesOnExitNode: config.DisableRoutesAndAliasesOnExitNode,

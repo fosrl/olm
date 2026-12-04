@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fosrl/newt/bind"
@@ -897,9 +898,7 @@ func (pm *PeerMonitor) checkLocalEndpoints() bool {
 	maxAttempts := pm.holepunchMaxAttempts
 	pm.mutex.Unlock()
 
-	anyChanged := false
-
-	for siteID, endpoints := range candidates {
+	return forEachSiteConcurrently(candidates, func(siteID int, endpoints []string) bool {
 		if activeEndpoint := active[siteID]; activeEndpoint != "" {
 			// Already using a local endpoint - verify it's still working.
 			result := pm.holepunchTester.TestEndpoint(activeEndpoint, timeout)
@@ -907,12 +906,12 @@ func (pm *PeerMonitor) checkLocalEndpoints() bool {
 			pm.mutex.Lock()
 			if _, stillTracked := pm.localEndpoints[siteID]; !stillTracked {
 				pm.mutex.Unlock()
-				continue // peer was removed while we were testing
+				return false // peer was removed while we were testing
 			}
 			if result.Success {
 				pm.localFailures[siteID] = 0
 				pm.mutex.Unlock()
-				continue
+				return false
 			}
 			pm.localFailures[siteID]++
 			failureCount := pm.localFailures[siteID]
@@ -934,7 +933,6 @@ func (pm *PeerMonitor) checkLocalEndpoints() bool {
 				remainingLocal := remainingLocalCandidates(pm.localEndpoints[siteID], activeEndpoint)
 				pm.mutex.Unlock()
 
-				anyChanged = true
 				pm.deactivateLocalEndpoint(siteID)
 
 				// Don't wait out the next backed-off checkHolepunchEndpoints tick to find out
@@ -942,8 +940,9 @@ func (pm *PeerMonitor) checkLocalEndpoints() bool {
 				// local candidates) now so a total connectivity loss triggers relay within
 				// ~1-2 seconds instead of potentially tens of seconds.
 				go pm.rapidTestOnLocalFallback(siteID, publicEndpoint, remainingLocal)
+				return true
 			}
-			continue
+			return false
 		}
 
 		// Not currently using a local endpoint - probe candidates in order.
@@ -964,13 +963,11 @@ func (pm *PeerMonitor) checkLocalEndpoints() bool {
 			pm.mutex.Unlock()
 
 			logger.Info("Local endpoint %s for site %d is reachable (RTT: %v), switching to local connection", endpoint, siteID, result.RTT)
-			anyChanged = true
 			pm.activateLocalEndpoint(siteID, endpoint)
-			break
+			return true
 		}
-	}
-
-	return anyChanged
+		return false
+	})
 }
 
 // activateLocalEndpoint invokes the switch callback and notifies the server that a local
@@ -1021,9 +1018,7 @@ func (pm *PeerMonitor) checkHolepunchEndpoints() bool {
 	maxAttempts := pm.holepunchMaxAttempts
 	pm.mutex.Unlock()
 
-	anyStatusChanged := false
-
-	for siteID, endpoint := range endpoints {
+	return forEachSiteConcurrently(endpoints, func(siteID int, endpoint string) bool {
 		// logger.Debug("holepunchTester: testing endpoint for site %d: %s", siteID, endpoint)
 		result := pm.holepunchTester.TestEndpoint(endpoint, timeout)
 
@@ -1031,7 +1026,7 @@ func (pm *PeerMonitor) checkHolepunchEndpoints() bool {
 		// Check if peer was removed while we were testing
 		if _, stillExists := pm.holepunchEndpoints[siteID]; !stillExists {
 			pm.mutex.Unlock()
-			continue // Peer was removed, skip processing
+			return false // Peer was removed, skip processing
 		}
 
 		previousStatus, exists := pm.holepunchStatus[siteID]
@@ -1050,7 +1045,6 @@ func (pm *PeerMonitor) checkHolepunchEndpoints() bool {
 		// Log status changes
 		statusChanged := !exists || previousStatus != result.Success
 		if statusChanged {
-			anyStatusChanged = true
 			if result.Success {
 				logger.Info("Holepunch to site %d (%s) is CONNECTED (RTT: %v)", siteID, endpoint, result.RTT)
 			} else {
@@ -1085,7 +1079,7 @@ func (pm *PeerMonitor) checkHolepunchEndpoints() bool {
 		pm.mutex.Unlock()
 
 		if !stillRunning {
-			return anyStatusChanged // Stop processing if shutdown is in progress
+			return statusChanged // Shutdown is in progress, don't send relay messages
 		}
 
 		if !result.Success && !isRelayed && failureCount >= maxAttempts {
@@ -1101,9 +1095,40 @@ func (pm *PeerMonitor) checkHolepunchEndpoints() bool {
 				pm.sendUnRelay(siteID)
 			}
 		}
+
+		return statusChanged
+	})
+}
+
+// probeConcurrency bounds how many sites forEachSiteConcurrently probes at
+// once. A client with thousands of sites can't probe them one after another:
+// at a 2s timeout per unreachable site a single pass would take over an hour,
+// and relay decisions would wait on it. Probing them all at once would instead
+// burst thousands of packets through the shared WireGuard socket and drop
+// replies, which shows up as false holepunch failures.
+const probeConcurrency = 64
+
+// forEachSiteConcurrently runs fn for every site in items, at most
+// probeConcurrency at a time, and reports whether any call returned true.
+func forEachSiteConcurrently[T any](items map[int]T, fn func(siteID int, item T) bool) bool {
+	var changed atomic.Bool
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, probeConcurrency)
+
+	for siteID, item := range items {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if fn(siteID, item) {
+				changed.Store(true)
+			}
+		}()
 	}
 
-	return anyStatusChanged
+	wg.Wait()
+	return changed.Load()
 }
 
 // GetHolepunchStatus returns the current holepunch status for all endpoints

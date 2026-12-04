@@ -261,9 +261,12 @@ func (o *Olm) handleConnect(msg websocket.WSMessage) {
 		}
 
 		// we still call this to add the aliases for jit lookup but we just do that then pass inside. need to skip the above so we dont add to the api
+		// One bad site must not abort the whole connect: returning here would
+		// leave the tunnel half configured and never registered, and the more
+		// sites a client has the likelier it is that one of them fails.
 		if err := o.peerManager.AddPeer(site); err != nil {
-			logger.Error("Failed to add peer: %v", err)
-			return
+			logger.Error("Failed to add peer for site %d: %v", site.SiteId, err)
+			continue
 		}
 
 		logger.Info("Configured peer %s", site.PublicKey)
