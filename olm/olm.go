@@ -180,6 +180,10 @@ type Olm struct {
 	// site. Created with the websocket client in StartTunnel.
 	peerAddBatch *monitor.SiteBatchSender
 
+	// exitNodeRotationMu serializes setSiteExitNode, which reads the hole punch
+	// rotation and then changes it.
+	exitNodeRotationMu sync.Mutex
+
 	// Hole punch triggers are coalesced (see triggerHolePunch).
 	holePunchTriggerMu      sync.Mutex
 	holePunchTriggerRunning bool

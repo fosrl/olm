@@ -2,6 +2,7 @@ package olm
 
 import (
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/fosrl/newt/holepunch"
@@ -490,12 +491,6 @@ func (o *Olm) handleWgPeerHolepunchAddSite(msg websocket.WSMessage) {
 		logger.Debug("Ignoring peer-handshake message: peerManager is nil (shutdown in progress)")
 		return
 	}
-	_, exists := pm.GetPeer(handshakeData.SiteId)
-	if exists {
-		logger.Warn("Peer with site ID %d already added", handshakeData.SiteId)
-		return
-	}
-
 	relayPort := handshakeData.ExitNode.RelayPort
 	if relayPort == 0 {
 		relayPort = 21820 // default relay port
@@ -509,11 +504,28 @@ func (o *Olm) handleWgPeerHolepunchAddSite(msg websocket.WSMessage) {
 		SiteIds:   []int{siteId},
 	}
 
-	added := o.holePunchManager.AddExitNode(exitNode)
-	if added {
-		logger.Info("Added exit node %s to holepunch rotation for handshake", exitNode.Endpoint)
+	_, exists := pm.GetPeer(siteId)
+	if exists {
+		// The server sends this for every connected client whenever the site
+		// (re)connects, so the peer is usually already here. The site may have
+		// moved to a different exit node though, and the relay on that node only
+		// learns where to send our traffic from our hole punches. Move the site
+		// to the new exit node in the rotation and punch it now, otherwise
+		// relaying through it fails until the client restarts.
+		if o.setSiteExitNode(siteId, exitNode) {
+			logger.Info("Site %d moved to exit node %s, hole punching it", siteId, exitNode.Endpoint)
+			o.triggerHolePunch()
+			o.holePunchManager.ResetServerHolepunchInterval()
+		} else {
+			logger.Debug("Peer with site ID %d already added on exit node %s", siteId, exitNode.Endpoint)
+		}
+		return
+	}
+
+	if o.setSiteExitNode(siteId, exitNode) {
+		logger.Info("Added exit node %s to holepunch rotation for site %d", exitNode.Endpoint, siteId)
 	} else {
-		logger.Debug("Exit node %s already in holepunch rotation", exitNode.Endpoint)
+		logger.Debug("Exit node %s already in holepunch rotation for site %d", exitNode.Endpoint, siteId)
 	}
 
 	o.triggerHolePunch()                              // Trigger immediate hole punch attempt
@@ -533,6 +545,63 @@ func (o *Olm) handleWgPeerHolepunchAddSite(msg websocket.WSMessage) {
 	o.peerSendMu.Unlock()
 
 	logger.Info("Initiated handshake for site %d with exit node %s", handshakeData.SiteId, handshakeData.ExitNode.Endpoint)
+}
+
+// setSiteExitNode makes exitNode the only exit node in the hole punch rotation
+// that lists siteId. The site is taken off any other exit node first, which
+// drops that node if no other site uses it. If exitNode is already in the
+// rotation for other sites, siteId is added to its SiteIds so removing those
+// sites later doesn't drop a node this site still needs. Returns false if the
+// rotation already had the site on exitNode only and nothing changed.
+func (o *Olm) setSiteExitNode(siteId int, exitNode holepunch.ExitNode) bool {
+	hpm := o.holePunchManager
+	if hpm == nil {
+		return false
+	}
+
+	o.exitNodeRotationMu.Lock()
+	defer o.exitNodeRotationMu.Unlock()
+
+	onTarget := false
+	onOther := false
+	for _, node := range hpm.GetExitNodes() {
+		if !slices.Contains(node.SiteIds, siteId) {
+			continue
+		}
+		if node.Endpoint == exitNode.Endpoint {
+			onTarget = true
+		} else {
+			onOther = true
+		}
+	}
+	if onTarget && !onOther {
+		return false
+	}
+
+	if onOther {
+		hpm.RemoveExitNodesByPeer(siteId)
+	}
+
+	var existing *holepunch.ExitNode
+	for _, node := range hpm.GetExitNodes() {
+		if node.Endpoint == exitNode.Endpoint {
+			existing = &node
+			break
+		}
+	}
+
+	if existing == nil {
+		hpm.AddExitNode(exitNode)
+		return true
+	}
+
+	// AddExitNode won't touch a node that is already there, so swap it for one
+	// that also lists this site.
+	merged := *existing
+	merged.SiteIds = append(slices.Clone(existing.SiteIds), siteId)
+	hpm.RemoveExitNode(merged.Endpoint)
+	hpm.AddExitNode(merged)
+	return true
 }
 
 func (o *Olm) handleCancelChain(msg websocket.WSMessage) {
