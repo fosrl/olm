@@ -192,3 +192,17 @@ func TestDialTunnelRejectsIPv6Upstream(t *testing.T) {
 		t.Fatal("Expected error dialing an IPv6 upstream through the tunnel, got nil")
 	}
 }
+
+func TestIsDoHCanary(t *testing.T) {
+	for name, want := range map[string]bool{
+		"use-application-dns.net.":     true,
+		"USE-Application-DNS.net.":     true,
+		"use-application-dns.net":      false, // queries are always fully qualified
+		"www.use-application-dns.net.": false,
+		"example.com.":                 false,
+	} {
+		if got := isDoHCanary(name); got != want {
+			t.Errorf("isDoHCanary(%q) = %v, want %v", name, got, want)
+		}
+	}
+}

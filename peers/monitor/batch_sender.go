@@ -44,6 +44,9 @@ type batchSender struct {
 	burstStarted  time.Time
 	runOnce       sync.Once
 	stopChan      chan struct{}
+	// supportsBatch reports whether the server understands the batched wire format for
+	// messageType. nil means wsClient.SupportsBatchedSiteMessages.
+	supportsBatch func() bool
 }
 
 func newBatchSender(wsClient *websocket.Client, messageType string) *batchSender {
@@ -99,6 +102,22 @@ func (b *batchSender) cancel(chainId string) bool {
 	return true
 }
 
+// cancelSite removes every pending item for siteID, e.g. when the server answers without
+// a chainId or a newer request for the same site replaces it. Returns true if any was
+// pending.
+func (b *batchSender) cancelSite(siteID int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	found := false
+	for chainId, item := range b.items {
+		if item.siteID == siteID {
+			delete(b.items, chainId)
+			found = true
+		}
+	}
+	return found
+}
+
 // cancelAll clears all pending items, e.g. on shutdown.
 func (b *batchSender) cancelAll() {
 	b.mu.Lock()
@@ -131,13 +150,17 @@ func (b *batchSender) flush() {
 	}
 	wsClient := b.wsClient
 	messageType := b.messageType
+	supportsBatch := b.supportsBatch
 	b.mu.Unlock()
 
 	if len(ready) == 0 || wsClient == nil {
 		return
 	}
 
-	if !wsClient.SupportsBatchedSiteMessages() {
+	if supportsBatch == nil {
+		supportsBatch = wsClient.SupportsBatchedSiteMessages
+	}
+	if !supportsBatch() {
 		b.sendIndividually(wsClient, messageType, ready)
 		return
 	}
@@ -209,4 +232,55 @@ func (b *batchSender) close() {
 	default:
 		close(b.stopChan)
 	}
+}
+
+// SiteBatchSender is batchSender for site messages sent from outside the peer monitor,
+// such as the olm/wg/server/peer/add requests a sync makes for every new site. Sites
+// added in a burst go out as one message, and unacknowledged ones are retried together.
+type SiteBatchSender struct {
+	b *batchSender
+}
+
+// NewSiteBatchSender creates a SiteBatchSender for messageType. supportsBatch reports
+// whether the connected server understands the batched siteIds/chainIds form; when it
+// doesn't, each site is sent as its own singular siteId/chainId message instead.
+func NewSiteBatchSender(wsClient *websocket.Client, messageType string, supportsBatch func() bool) *SiteBatchSender {
+	b := newBatchSender(wsClient, messageType)
+	b.supportsBatch = supportsBatch
+	return &SiteBatchSender{b: b}
+}
+
+// Add queues siteID and returns the chainId the server will echo back for it.
+func (s *SiteBatchSender) Add(siteID int) string {
+	if s == nil {
+		return ""
+	}
+	return s.b.add(siteID, "")
+}
+
+// Cancel stops retrying chainId. Returns true if it was pending.
+func (s *SiteBatchSender) Cancel(chainId string) bool {
+	if s == nil || chainId == "" {
+		return false
+	}
+	return s.b.cancel(chainId)
+}
+
+// CancelSite stops retrying every pending item for siteID. Returns true if any was
+// pending.
+func (s *SiteBatchSender) CancelSite(siteID int) bool {
+	if s == nil {
+		return false
+	}
+	return s.b.cancelSite(siteID)
+}
+
+// Close drops everything pending and stops the retry loop. The sender must not be used
+// again afterwards.
+func (s *SiteBatchSender) Close() {
+	if s == nil {
+		return
+	}
+	s.b.cancelAll()
+	s.b.close()
 }

@@ -94,6 +94,7 @@ type StatusResponse struct {
 	Connected       bool                    `json:"connected"`
 	Registered      bool                    `json:"registered"`
 	Terminated      bool                    `json:"terminated"`
+	Restarting      bool                    `json:"restarting,omitempty"` // a server-requested restart is underway (olm/restart until registered again)
 	OlmError        *OlmError               `json:"error,omitempty"`
 	Version         string                  `json:"version,omitempty"`
 	Agent           string                  `json:"agent,omitempty"`
@@ -103,8 +104,30 @@ type StatusResponse struct {
 	ExitNodeStatus  *ExitNodeStatus         `json:"exitNode,omitempty"`
 	GatewayActive   bool                    `json:"gatewayActive,omitempty"`
 	GatewaySiteIds  []int                   `json:"gatewaySiteIds,omitempty"`
+	DNSBlocked      uint64                  `json:"dnsBlocked,omitempty"` // DNS queries refused by the blocklist since the tunnel started
+	BlockPage       *BlockPageStatus        `json:"blockPage,omitempty"`  // set while the server sends domains that get a block page
 
 	GatewaySiteResourceId int `json:"gatewaySiteResourceId,omitempty"` // the gateway site resource the selection belongs to; 0 when inactive
+}
+
+// BlockPageStatus describes whether olm can show the block page for blocked
+// domains. Browsers only accept it over HTTPS when the system trusts this
+// device's block page certificate authority.
+type BlockPageStatus struct {
+	// Active is whether blocked domains are sent to the block page. When
+	// false, their lookups fail instead.
+	Active bool `json:"active"`
+	// Trusted is whether the system trusts the block page CA.
+	Trusted bool `json:"trusted"`
+	// CAPath is the CA certificate file, for installing it by hand or with
+	// MDM. GET /blockpage/ca returns the same certificate.
+	CAPath string `json:"caPath,omitempty"`
+	// Error is why the CA is not trusted, if known.
+	Error string `json:"error,omitempty"`
+	// NeedsTrust is whether the CA exists but is not trusted. A host app can
+	// then fetch it from GET /blockpage/ca, add it to the trust store with
+	// the user's approval, and call POST /blockpage/recheck.
+	NeedsTrust bool `json:"needsTrust,omitempty"`
 }
 
 type MetadataChangeRequest struct {
@@ -144,11 +167,23 @@ type API struct {
 	isConnected    bool
 	isRegistered   bool
 	isTerminated   bool
+	isRestarting   bool
 	olmError       *OlmError
 	gatewayActive  bool
 	gatewaySiteIds []int
 
 	gatewaySiteResourceId int
+
+	// dnsBlockedProvider reports the blocked query count. It is a callback
+	// because the count changes on every blocked query.
+	dnsBlockedProvider func() uint64
+	// blockPageProvider reports the block page status (nil when it is not in
+	// use) and blockPageCAProvider the CA certificate in PEM form (nil when
+	// there is none). blockPageRecheck checks the CA's trust again and
+	// returns the new status.
+	blockPageProvider   func() *BlockPageStatus
+	blockPageCAProvider func() []byte
+	blockPageRecheck    func() *BlockPageStatus
 
 	version string
 	agent   string
@@ -227,6 +262,8 @@ func (s *API) Start() error {
 	mux.HandleFunc("/jit-connect", s.handleJITConnect)
 	mux.HandleFunc("/gateway/select", s.handleSelectGateway)
 	mux.HandleFunc("/gateway/disable", s.handleDisableGateway)
+	mux.HandleFunc("/blockpage/ca", s.handleBlockPageCA)
+	mux.HandleFunc("/blockpage/recheck", s.handleBlockPageRecheck)
 
 	s.server = &http.Server{
 		Handler: mux,
@@ -368,6 +405,13 @@ func (s *API) SetTerminated(terminated bool) {
 	s.isTerminated = terminated
 }
 
+// SetRestarting sets whether a server-requested restart is in progress
+func (s *API) SetRestarting(restarting bool) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.isRestarting = restarting
+}
+
 // ClearPeerStatuses clears all peer statuses
 func (s *API) ClearPeerStatuses() {
 	s.statusMu.Lock()
@@ -387,6 +431,89 @@ func (s *API) SetAgent(agent string) {
 	s.statusMu.Lock()
 	defer s.statusMu.Unlock()
 	s.agent = agent
+}
+
+// SetDNSBlockedProvider sets the function that reports how many DNS queries
+// the blocklist has refused. Pass nil to clear it.
+func (s *API) SetDNSBlockedProvider(fn func() uint64) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.dnsBlockedProvider = fn
+}
+
+func (s *API) dnsBlocked() uint64 {
+	if s.dnsBlockedProvider == nil {
+		return 0
+	}
+	return s.dnsBlockedProvider()
+}
+
+// SetBlockPageProviders sets the functions that report the block page status
+// and its CA certificate, and that check the CA's trust again. Pass nils to
+// clear them.
+func (s *API) SetBlockPageProviders(status func() *BlockPageStatus, caPEM func() []byte, recheck func() *BlockPageStatus) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.blockPageProvider = status
+	s.blockPageCAProvider = caPEM
+	s.blockPageRecheck = recheck
+}
+
+// handleBlockPageRecheck checks again whether the system trusts the block
+// page CA and turns the block page on if it now does. A host app calls it
+// after adding the CA to the trust store. It returns the new status.
+func (s *API) handleBlockPageRecheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.statusMu.RLock()
+	recheck := s.blockPageRecheck
+	s.statusMu.RUnlock()
+
+	if recheck == nil {
+		http.Error(w, "Block page not in use", http.StatusNotFound)
+		return
+	}
+	st := recheck()
+	if st == nil {
+		http.Error(w, "Block page not in use", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(st)
+}
+
+func (s *API) blockPage() *BlockPageStatus {
+	if s.blockPageProvider == nil {
+		return nil
+	}
+	return s.blockPageProvider()
+}
+
+// handleBlockPageCA returns the block page CA certificate (PEM), so a host app
+// or an administrator can add it to the trust store when olm could not.
+func (s *API) handleBlockPageCA(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.statusMu.RLock()
+	provider := s.blockPageCAProvider
+	s.statusMu.RUnlock()
+
+	var pem []byte
+	if provider != nil {
+		pem = provider()
+	}
+	if len(pem) == 0 {
+		http.Error(w, "No block page certificate", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-pem-file")
+	w.Header().Set("Content-Length", strconv.Itoa(len(pem)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pem)
 }
 
 // SetOrgID sets the organization ID
@@ -545,6 +672,7 @@ func (s *API) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Connected:       s.isConnected,
 		Registered:      s.isRegistered,
 		Terminated:      s.isTerminated,
+		Restarting:      s.isRestarting,
 		OlmError:        s.olmError,
 		Version:         s.version,
 		Agent:           s.agent,
@@ -554,6 +682,8 @@ func (s *API) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ExitNodeStatus:  s.exitNodeStatus,
 		GatewayActive:   s.gatewayActive,
 		GatewaySiteIds:  s.gatewaySiteIds,
+		DNSBlocked:      s.dnsBlocked(),
+		BlockPage:       s.blockPage(),
 
 		GatewaySiteResourceId: s.gatewaySiteResourceId,
 	}
@@ -717,6 +847,7 @@ func (s *API) GetStatus() StatusResponse {
 		Connected:       s.isConnected,
 		Registered:      s.isRegistered,
 		Terminated:      s.isTerminated,
+		Restarting:      s.isRestarting,
 		OlmError:        s.olmError,
 		Version:         s.version,
 		Agent:           s.agent,
@@ -726,6 +857,8 @@ func (s *API) GetStatus() StatusResponse {
 		ExitNodeStatus:  s.exitNodeStatus,
 		GatewayActive:   s.gatewayActive,
 		GatewaySiteIds:  s.gatewaySiteIds,
+		DNSBlocked:      s.dnsBlocked(),
+		BlockPage:       s.blockPage(),
 
 		GatewaySiteResourceId: s.gatewaySiteResourceId,
 	}

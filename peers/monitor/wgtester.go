@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"encoding/binary"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"time"
@@ -282,7 +283,15 @@ func (c *Client) StartMonitor(callback MonitorCallback) error {
 		stableCount := 0
 		currentInterval := c.minInterval
 
-		timer := time.NewTimer(currentInterval)
+		// Delay the first check by a random part of an extra interval. Every
+		// peer's monitor starts at the same moment when the client connects
+		// to many sites at once, and without this they would all keep probing
+		// on the same tick.
+		firstDelay := currentInterval
+		if currentInterval > 0 {
+			firstDelay += rand.N(currentInterval)
+		}
+		timer := time.NewTimer(firstDelay)
 		defer timer.Stop()
 
 		for {

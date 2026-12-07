@@ -39,6 +39,31 @@ type WatchdogConfig struct {
 	FailureThreshold int
 }
 
+// SpawnWatchdogConfig captures the inputs needed to launch the external
+// watchdog subprocess that monitors the calling olm process and forces a
+// DNS reset if the parent dies before restoring DNS.
+type SpawnWatchdogConfig struct {
+	// Executable is the path to the binary that will host the watchdog
+	// (typically os.Executable()). The binary must understand the
+	// watchdog subcommand layout described below.
+	Executable string
+
+	// Subcommand is the argv prefix the binary uses to enter watchdog
+	// mode (e.g., []string{"watchdog"} or []string{"dns", "watchdog"}).
+	Subcommand []string
+
+	// InterfaceName is the WireGuard interface whose DNS override should
+	// be reset if the parent dies.
+	InterfaceName string
+
+	// SocketPath is the parent's olm API socket path (may be empty).
+	SocketPath string
+
+	// LogFile, if non-empty, is the path the watchdog writes its stdout
+	// and stderr to. If empty, output is discarded.
+	LogFile string
+}
+
 // RunWatchdog runs the watchdog loop in the current process until either
 // (a) the parent dies and DNS is reset, or (b) ctx is cancelled.
 func RunWatchdog(ctx context.Context, cfg WatchdogConfig) error {
@@ -57,6 +82,12 @@ func RunWatchdog(ctx context.Context, cfg WatchdogConfig) error {
 
 	ticker := time.NewTicker(cfg.CheckInterval)
 	defer ticker.Stop()
+
+	// Check once straight away. On Windows this opens a handle to the
+	// parent, so a later process reusing its PID is not mistaken for it.
+	if !pidAlive(cfg.ParentPID) {
+		logger.Warn("DNS watchdog: parent %d is not running at start", cfg.ParentPID)
+	}
 
 	consecutiveFailures := 0
 

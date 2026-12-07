@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fosrl/newt/logger"
@@ -21,11 +22,18 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 const (
 	DNSPort = 53
+
+	// blockPageTTL is the TTL of the answer that points a blocked domain at
+	// the proxy's own address for the block page. Short, so lifting a block
+	// or losing certificate trust takes effect soon.
+	blockPageTTL = 30
 )
 
 // DNSProxy implements a DNS proxy using gvisor netstack
@@ -64,6 +72,28 @@ type DNSProxy struct {
 	// connected yet, giving the caller a chance to initiate a JIT connection.
 	// It is invoked asynchronously so it never blocks DNS resolution.
 	jitHandler func(siteId int)
+
+	// blocklist holds the domains this proxy refuses to resolve. It is swapped
+	// whole by SetBlocklist so queries read it without locking. A nil pointer
+	// (the default) blocks nothing.
+	blocklist atomic.Pointer[Blocklist]
+	// queryLog aggregates queries (allowed and blocked) for reporting to the
+	// server. Nil when the server did not ask for queries to be reported.
+	queryLog atomic.Pointer[QueryLog]
+	// blockedCount is every query blocked since the proxy started, whether or
+	// not blocks are reported.
+	blockedCount atomic.Uint64
+	// pageList holds blocked domains that browsers are sent to the block page
+	// for. While blockPageActive is set, lookups of them answer with proxyIP,
+	// where the block page server listens; otherwise they fail like the
+	// domains in blocklist. Swapped whole like blocklist.
+	pageList        atomic.Pointer[Blocklist]
+	blockPageActive atomic.Bool
+	// allowList holds domains the server allows even though a parent domain
+	// is on blocklist or pageList, such as music.example.com allowed while
+	// example.com is blocked. A name it matches is never blocked. Swapped
+	// whole like blocklist.
+	allowList atomic.Pointer[Blocklist]
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -112,10 +142,11 @@ func NewDNSProxy(middleDevice *device.MiddleDevice, mtu int, utilitySubnet strin
 		proxy.tunnelIP = addr
 	}
 
-	// Create gvisor netstack for receiving DNS queries
+	// Create gvisor netstack for receiving DNS queries. TCP is for the block
+	// page server (see ListenTCP).
 	stackOpts := stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol, tcp.NewProtocol},
 		HandleLocal:        true,
 	}
 
@@ -273,6 +304,9 @@ func (p *DNSProxy) Stop() {
 	}
 	p.cancel()
 
+	// Flush any pending query log entries while the websocket is still up.
+	p.SetQueryLogSender(nil)
+
 	// Close the endpoint first to unblock any pending Read() calls in runPacketSender
 	if p.ep != nil {
 		p.ep.Close()
@@ -300,21 +334,29 @@ func (p *DNSProxy) GetProxyIP() netip.Addr {
 	return p.proxyIP
 }
 
+// Stopped reports whether Stop has been called.
+func (p *DNSProxy) Stopped() bool {
+	return p.ctx.Err() != nil
+}
+
 // handlePacket is called by the filter for packets destined to DNS proxy IP
 func (p *DNSProxy) handlePacket(packet []byte) bool {
 	if len(packet) < 20 {
 		return false // Don't drop, malformed
 	}
 
-	// Quick check for UDP port 53
+	// UDP 53 is DNS. All TCP goes to the netstack: the block page server
+	// listens there (see ListenTCP), and closed ports get a reset right away
+	// instead of the connection hanging.
 	proto, ok := util.GetProtocol(packet)
-	if !ok || proto != 17 { // 17 = UDP
-		return false // Not UDP, don't handle
+	if !ok || (proto != 17 && proto != 6) { // 17 = UDP, 6 = TCP
+		return false
 	}
-
-	port, ok := util.GetDestPort(packet)
-	if !ok || port != DNSPort {
-		return false // Not DNS port
+	if proto == 17 {
+		port, ok := util.GetDestPort(packet)
+		if !ok || port != DNSPort {
+			return false // Not DNS port
+		}
 	}
 
 	// Inject packet into our netstack
@@ -406,6 +448,41 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 	question := msg.Question[0]
 	logger.Debug("DNS query for %s (type %s)", question.Name, dns.TypeToString[question.Qtype])
 
+	// Firefox turns off its default DNS over HTTPS when this name does not
+	// resolve. Otherwise it can send queries straight to a DoH provider, past
+	// both the blocklists and Pangolin aliases.
+	if isDoHCanary(question.Name) {
+		logger.Debug("Answering NXDOMAIN for the Firefox DoH canary %s", question.Name)
+		p.writeResponse(udpConn, clientAddr, blockedResponse(msg))
+		return
+	}
+
+	// Blocked names are refused before anything else, including names that
+	// matchDomains would otherwise send straight to the host's own DNS servers.
+	if decision := p.blockDecision(question.Name); decision != notBlocked {
+		p.blockedCount.Add(1)
+		p.logQuery(question.Name, QueryActionBlocked)
+		var response *dns.Msg
+		if decision == blockWithPage {
+			logger.Debug("Sending DNS query for %s to the block page", question.Name)
+			response = p.blockPageResponse(msg, question)
+		} else {
+			logger.Debug("Blocking DNS query for %s", question.Name)
+			response = blockedResponse(msg)
+		}
+		responseData, err := response.Pack()
+		if err != nil {
+			logger.Error("Failed to pack blocked DNS response: %v", err)
+			return
+		}
+		if _, err := udpConn.WriteTo(responseData, clientAddr); err != nil {
+			logger.Error("Failed to send blocked DNS response: %v", err)
+		}
+		return
+	}
+
+	p.logQuery(question.Name, QueryActionAllowed)
+
 	// If matchDomains is configured and this query's name doesn't match any of
 	// the configured patterns, skip local records and upstream entirely and
 	// send it straight to the host's own system DNS servers.
@@ -465,6 +542,177 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 	if err != nil {
 		logger.Error("Failed to send DNS response: %v", err)
 	}
+}
+
+// firefoxDoHCanary is the domain Firefox looks up to decide whether the
+// network wants its own resolver used. NXDOMAIN keeps Firefox on the system
+// resolver unless the user turned DoH on explicitly.
+const firefoxDoHCanary = "use-application-dns.net."
+
+func isDoHCanary(name string) bool {
+	return strings.EqualFold(name, firefoxDoHCanary)
+}
+
+func (p *DNSProxy) writeResponse(udpConn *gonet.UDPConn, clientAddr net.Addr, response *dns.Msg) {
+	responseData, err := response.Pack()
+	if err != nil {
+		logger.Error("Failed to pack DNS response: %v", err)
+		return
+	}
+	if _, err := udpConn.WriteTo(responseData, clientAddr); err != nil {
+		logger.Error("Failed to send DNS response: %v", err)
+	}
+}
+
+type blockDecisionKind int
+
+const (
+	notBlocked blockDecisionKind = iota
+	// blockFail answers NXDOMAIN.
+	blockFail
+	// blockWithPage points the name at the block page server.
+	blockWithPage
+)
+
+// blockDecision decides how to answer a query for name. Names on the allow
+// list, and names that have a local record (Pangolin aliases), are never
+// blocked, so a bad blocklist entry cannot break access to private resources. A name on the page list fails
+// like any other blocked name while the block page is not active, for example
+// because the system does not trust its certificate.
+func (p *DNSProxy) blockDecision(name string) blockDecisionKind {
+	page := p.pageList.Load().Blocked(name)
+	if !page && !p.blocklist.Load().Blocked(name) {
+		return notBlocked
+	}
+	if p.allowList.Load().Blocked(name) || p.hasLocalAddressRecord(name) {
+		return notBlocked
+	}
+	if page && p.blockPageActive.Load() {
+		return blockWithPage
+	}
+	return blockFail
+}
+
+// shouldBlock reports whether a query for name must not be resolved normally.
+func (p *DNSProxy) shouldBlock(name string) bool {
+	return p.blockDecision(name) != notBlocked
+}
+
+func (p *DNSProxy) hasLocalAddressRecord(name string) bool {
+	if _, exists := p.recordStore.GetRecords(name, RecordTypeA); exists {
+		return true
+	}
+	_, exists := p.recordStore.GetRecords(name, RecordTypeAAAA)
+	return exists
+}
+
+// PageBlocked reports whether host currently gets the block page. The block
+// page server uses it to decide which names it answers for.
+func (p *DNSProxy) PageBlocked(host string) bool {
+	return p.blockDecision(host) == blockWithPage
+}
+
+// blockPageResponse answers a query for a domain that gets the block page: an
+// A record for the proxy's own address, and no records of any other type, so
+// browsers do not try IPv6, HTTPS records or ECH and connect to the proxy.
+func (p *DNSProxy) blockPageResponse(query *dns.Msg, question dns.Question) *dns.Msg {
+	response := new(dns.Msg)
+	response.SetReply(query)
+	response.Authoritative = true
+	response.RecursionAvailable = true
+	if question.Qtype == dns.TypeA && question.Qclass == dns.ClassINET {
+		response.Answer = append(response.Answer, &dns.A{
+			Hdr: dns.RR_Header{
+				Name:   question.Name,
+				Rrtype: dns.TypeA,
+				Class:  dns.ClassINET,
+				Ttl:    blockPageTTL,
+			},
+			A: net.IP(p.proxyIP.AsSlice()),
+		})
+	}
+	return response
+}
+
+// blockedResponse builds the reply for a blocked query: NXDOMAIN, so clients
+// fail fast instead of waiting on a timeout.
+func blockedResponse(query *dns.Msg) *dns.Msg {
+	response := new(dns.Msg)
+	response.SetRcode(query, dns.RcodeNameError)
+	response.RecursionAvailable = true
+	return response
+}
+
+// SetBlocklist replaces the set of blocked domains. Pass nil to stop blocking.
+func (p *DNSProxy) SetBlocklist(bl *Blocklist) {
+	p.blocklist.Store(bl)
+}
+
+// SetPageBlocklist replaces the set of blocked domains that get the block
+// page. They are blocked whether or not the block page is active. Pass nil to
+// clear it.
+func (p *DNSProxy) SetPageBlocklist(bl *Blocklist) {
+	p.pageList.Store(bl)
+}
+
+// SetAllowlist replaces the set of domains (with their subdomains) that are
+// never blocked, whatever the block lists say. Pass nil to clear it.
+func (p *DNSProxy) SetAllowlist(bl *Blocklist) {
+	p.allowList.Store(bl)
+}
+
+// SetBlockPageActive sets whether domains on the page list resolve to the
+// block page server (true) or fail (false). Only set it while a block page
+// server is listening on ports 80 and 443 (see ListenTCP).
+func (p *DNSProxy) SetBlockPageActive(active bool) {
+	p.blockPageActive.Store(active)
+}
+
+// ListenTCP listens on port of the proxy's address inside its netstack. The
+// port can be listened on again right after the listener closes, even while
+// connections it accepted are still in TIME_WAIT.
+func (p *DNSProxy) ListenTCP(port uint16) (net.Listener, error) {
+	var wq waiter.Queue
+	ep, tcpErr := p.stack.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if tcpErr != nil {
+		return nil, fmt.Errorf("create TCP endpoint: %v", tcpErr)
+	}
+	ep.SocketOptions().SetReuseAddress(true)
+	addr := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(p.proxyIP.As4()), Port: port}
+	if tcpErr := ep.Bind(addr); tcpErr != nil {
+		ep.Close()
+		return nil, fmt.Errorf("bind %s:%d: %v", p.proxyIP, port, tcpErr)
+	}
+	if tcpErr := ep.Listen(64); tcpErr != nil {
+		ep.Close()
+		return nil, fmt.Errorf("listen on %s:%d: %v", p.proxyIP, port, tcpErr)
+	}
+	return gonet.NewTCPListener(p.stack, &wq, ep), nil
+}
+
+// SetQueryLogSender enables reporting of queries, allowed and blocked. Queries
+// are aggregated and handed to send in batches. Passing nil stops reporting and
+// flushes what is pending.
+func (p *DNSProxy) SetQueryLogSender(send QueryLogSendFunc) {
+	var next *QueryLog
+	if send != nil {
+		next = NewQueryLog(send)
+	}
+	if old := p.queryLog.Swap(next); old != nil {
+		old.Stop()
+	}
+}
+
+// logQuery records a query in the query log when reporting is on.
+func (p *DNSProxy) logQuery(name, action string) {
+	if ql := p.queryLog.Load(); ql != nil {
+		ql.Record(strings.ToLower(strings.TrimSuffix(name, ".")), action)
+	}
+}
+
+// BlockedCount returns how many queries this proxy has blocked.
+func (p *DNSProxy) BlockedCount() uint64 {
+	return p.blockedCount.Load()
 }
 
 // checkLocalRecords checks if we have local records for the query

@@ -45,3 +45,24 @@ func TestCompareVersions(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchedPeerAddVersion(t *testing.T) {
+	cases := []struct {
+		version string
+		want    bool
+	}{
+		{"", false},
+		{"1.27.2", false},
+		{"1.27.1-s.3", false},
+		{"1.28.0-rc.0", true},
+		{"1.28.0", true},
+		{"1.28.0-s.1", true},
+		{"1.29.0", true},
+	}
+
+	for _, c := range cases {
+		if got := serverVersionAtLeast(c.version, minBatchedPeerAddVersion); got != c.want {
+			t.Errorf("serverVersionAtLeast(%q, %q) = %v, want %v", c.version, minBatchedPeerAddVersion, got, c.want)
+		}
+	}
+}

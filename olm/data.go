@@ -2,8 +2,6 @@ package olm
 
 import (
 	"encoding/json"
-	"fmt"
-	"time"
 
 	"github.com/fosrl/newt/holepunch"
 	"github.com/fosrl/newt/logger"
@@ -253,21 +251,16 @@ func (o *Olm) handleSync(msg websocket.WSMessage) {
 			// New peer - add it using the add flow (with holepunch)
 			logger.Info("Sync: Adding new peer for site %d", siteId)
 
-			o.holePunchManager.TriggerHolePunch()
+			o.triggerHolePunch()
 			o.holePunchManager.ResetServerHolepunchInterval() // start sending immediately again so we fill in the endpoint on the cloud
 
 			// add the peer via the server
 			// this is important because newt needs to get triggered as well to add the peer once the hp is complete
-			chainId := fmt.Sprintf("sync-%d", expectedSite.SiteId)
+			// A sync can add thousands of sites at once, so these go through the
+			// batch sender: one message (and one retry loop) for the whole burst.
 			o.peerSendMu.Lock()
-			if stop, ok := o.stopPeerSends[chainId]; ok {
-				stop()
-			}
-			stopFunc, _ := o.websocket.SendMessageInterval("olm/wg/server/peer/add", map[string]interface{}{
-				"siteId":  expectedSite.SiteId,
-				"chainId": chainId,
-			}, 2*time.Second, 10)
-			o.stopPeerSends[chainId] = stopFunc
+			o.peerAddBatch.CancelSite(expectedSite.SiteId) // replace a request still pending from an earlier sync
+			o.peerAddBatch.Add(expectedSite.SiteId)
 			o.peerSendMu.Unlock()
 
 		} else {
@@ -333,7 +326,7 @@ func (o *Olm) handleSync(msg websocket.WSMessage) {
 					// If the endpoint changed, trigger holepunch to refresh NAT mappings
 					if expectedSite.Endpoint != "" && expectedSite.Endpoint != currentSite.Endpoint {
 						logger.Info("Sync: Endpoint changed for site %d, triggering holepunch to refresh NAT mappings", siteId)
-						o.holePunchManager.TriggerHolePunch()
+						o.triggerHolePunch()
 						o.holePunchManager.ResetServerHolepunchInterval()
 					}
 					logger.Info("Sync: Successfully updated peer for site %d", siteId)
@@ -393,7 +386,7 @@ func (o *Olm) syncExitNodes(expectedExitNodes []SyncExitNode) {
 			if o.holePunchManager.AddExitNode(hpExitNode) {
 				logger.Info("Sync: Successfully added exit node %s", endpoint)
 			}
-			o.holePunchManager.TriggerHolePunch()
+			o.triggerHolePunch()
 		}
 	}
 

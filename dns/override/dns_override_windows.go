@@ -73,20 +73,28 @@ func RestoreDNSOverride() error {
 // This function should be called early during startup, before any network operations,
 // to ensure DNS is working properly.
 //
-// On Windows, DNS configuration is tied to the interface GUID. When the WireGuard
-// interface is recreated, it gets a new GUID, so there's no stale state to clean up.
+// The NameServer value is tied to the interface GUID and goes away with the
+// interface, but the NRPT rule is machine-wide and survives reboots. Left
+// behind, it sends every DNS query to a proxy that no longer exists.
 func CleanupStaleState(interfaceName string) error {
-	// Windows DNS configuration via registry is interface-specific.
-	// When the WireGuard interface is recreated, it gets a new GUID,
-	// so there's no leftover state to clean up from previous sessions.
 	_ = interfaceName
-	logger.Debug("Windows DNS cleanup: no stale state to clean (interface-specific)")
+	if err := platform.RemoveNRPTRule(); err != nil {
+		return fmt.Errorf("remove stale NRPT rule: %w", err)
+	}
 	return nil
 }
 
-// ForceResetDNS forcibly clears any DNS override state. On Windows this is
-// largely a no-op because the registry override is tied to the interface
-// GUID and is reclaimed when the interface is torn down.
+// OverrideInstalled reports whether the machine-wide part of the DNS override
+// (the NRPT rule) is in place. A process that supervises the tunnel can use it
+// to find an override left behind by a tunnel that died, and remove it with
+// CleanupStaleState.
+func OverrideInstalled() bool {
+	return platform.NRPTRuleExists()
+}
+
+// ForceResetDNS forcibly clears any DNS override state: the in-memory
+// override if this process installed one, and the machine-wide NRPT rule
+// whichever process installed it.
 func ForceResetDNS(interfaceName string) error {
 	logger.Info("Forcing DNS reset on Windows (interface=%s)", interfaceName)
 	if configurator != nil {
