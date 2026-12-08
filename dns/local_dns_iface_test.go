@@ -31,3 +31,16 @@ func TestLocalDNSTargets(t *testing.T) {
 		t.Errorf("localDNSTargets() = %+v, want %+v", got, want)
 	}
 }
+
+func TestIsIPv6Address(t *testing.T) {
+	for address, want := range map[string]bool{
+		"10.20.32.1:53":          false,
+		"[::ffff:10.20.32.1]:53": false,
+		"[fd00::1]:53":           true,
+		"not-an-address":         false,
+	} {
+		if got := isIPv6Address(address); got != want {
+			t.Errorf("isIPv6Address(%q) = %v, want %v", address, got, want)
+		}
+	}
+}

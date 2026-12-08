@@ -10,7 +10,7 @@ import (
 // bindToInterface binds the socket to iface with SO_BINDTODEVICE, so the
 // kernel only considers routes through iface. A failure (missing
 // CAP_NET_RAW) is logged and leaves the socket unbound.
-func bindToInterface(c syscall.RawConn, iface string) error {
+func bindToInterface(c syscall.RawConn, iface, _ string) error {
 	var sockErr error
 	if err := c.Control(func(fd uintptr) {
 		sockErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, iface)

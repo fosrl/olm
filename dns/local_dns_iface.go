@@ -112,11 +112,18 @@ func queryLocalDNS(target localDNSTarget, query *dns.Msg, timeout time.Duration)
 		client.Dialer = &net.Dialer{
 			Timeout: timeout,
 			Control: func(network, address string, c syscall.RawConn) error {
-				return bindToInterface(c, iface)
+				return bindToInterface(c, iface, address)
 			},
 		}
 	}
 
 	response, _, err := client.Exchange(query, target.server)
 	return response, err
+}
+
+// isIPv6Address reports whether address ("host:port") is an IPv6 address,
+// for platforms that bind IPv4 and IPv6 sockets with different options.
+func isIPv6Address(address string) bool {
+	addrPort, err := netip.ParseAddrPort(address)
+	return err == nil && addrPort.Addr().Unmap().Is6()
 }
