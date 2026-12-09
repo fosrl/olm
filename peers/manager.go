@@ -100,6 +100,10 @@ type PeerManager struct {
 	// rapidTestSem bounds how many performRapidInitialTest runs probe at once
 	// (see rapidTestConcurrency).
 	rapidTestSem chan struct{}
+	// rapidTests remembers recent rapid test outcomes, to relay the rest of
+	// a burst without testing when holepunching is failing (see
+	// rapid_history.go).
+	rapidTests rapidTestHistory
 
 	// lastOwnerChange tracks, per allowed-IP CIDR, when ownership was last transferred.
 	// Used to enforce a cooldown so routes don't flap between two similarly-performing sites.
@@ -1764,6 +1768,18 @@ func (pm *PeerManager) RelayPeer(siteId int, relayEndpoint string, relayPort uin
 		logger.Info("Ignoring relay request for site %d: local connection is active", siteId)
 		return
 	}
+	if relayPort == 0 {
+		relayPort = 21820 // fall back to 21820 for backward compatibility
+	}
+	// A repeated reply (the request was sent again before the first reply
+	// was read) would otherwise reconfigure the peer to the endpoint it is
+	// already using.
+	if exists && peer.RelayEndpoint == relayEndpoint && peer.RelayPort == relayPort &&
+		pm.peerMonitor != nil && pm.peerMonitor.IsPeerRelayed(siteId) {
+		pm.mu.Unlock()
+		logger.Debug("Site %d is already relayed through %s:%d", siteId, relayEndpoint, relayPort)
+		return
+	}
 	if exists && pm.gatewayActive {
 		// Exclude the endpoint we're switching to before unexcluding the one
 		// we're switching from, so there's never a window with no bypass
@@ -1781,6 +1797,7 @@ func (pm *PeerManager) RelayPeer(siteId int, relayEndpoint string, relayPort uin
 	if exists {
 		// Store the relay endpoint
 		peer.RelayEndpoint = relayEndpoint
+		peer.RelayPort = relayPort
 		pm.peers[siteId] = peer
 	}
 	pm.mu.Unlock()
@@ -1794,10 +1811,6 @@ func (pm *PeerManager) RelayPeer(siteId int, relayEndpoint string, relayPort uin
 	formattedEndpoint := relayEndpoint
 	if strings.Contains(relayEndpoint, ":") {
 		formattedEndpoint = fmt.Sprintf("[%s]", relayEndpoint)
-	}
-
-	if relayPort == 0 {
-		relayPort = 21820 // fall back to 21820 for backward compatibility
 	}
 
 	// Update only the endpoint for this peer (update_only preserves other settings)
@@ -1837,9 +1850,13 @@ func (pm *PeerManager) performRapidInitialTest(siteId int, endpoint string, loca
 	// When the server sends thousands of sites at once (JIT mode disabled),
 	// every AddPeer starts one of these at the same moment. Running them all
 	// together would flood the shared WireGuard socket with test packets,
-	// replies would be dropped, and healthy sites would be relayed.
-	pm.rapidTestSem <- struct{}{}
-	defer func() { <-pm.rapidTestSem }()
+	// replies would be dropped, and healthy sites would be relayed. If the
+	// tests that do run show holepunching failing, the rest are relayed
+	// without a slot instead of each waiting out a failing test.
+	tested := pm.acquireRapidTestSlot()
+	if tested {
+		defer func() { <-pm.rapidTestSem }()
+	}
 
 	// The site may have been removed, or the tunnel closed, while this test
 	// waited for a slot.
@@ -1858,6 +1875,14 @@ func (pm *PeerManager) performRapidInitialTest(siteId int, endpoint string, loca
 	peerMonitor := pm.peerMonitor
 	pm.mu.RUnlock()
 	if peerMonitor == nil {
+		return
+	}
+
+	if !tested {
+		logger.Debug("Rapid test skipped for site %d, requesting relay", siteId)
+		if err := peerMonitor.RequestRelay(siteId); err != nil {
+			logger.Error("Failed to request relay for site %d: %v", siteId, err)
+		}
 		return
 	}
 
@@ -1881,6 +1906,8 @@ func (pm *PeerManager) performRapidInitialTest(siteId int, endpoint string, loca
 
 	wg.Wait()
 
+	pm.rapidTests.record(localWinner != "" || holepunchViable, time.Now())
+
 	if localWinner != "" {
 		logger.Info("Rapid test: local connection viable for site %d, switching to %s", siteId, localWinner)
 		pm.LocalPeer(siteId, localWinner)
@@ -1895,6 +1922,28 @@ func (pm *PeerManager) performRapidInitialTest(siteId int, endpoint string, loca
 		}
 	} else {
 		logger.Info("Rapid test passed for site %d, using direct connection", siteId)
+	}
+}
+
+// acquireRapidTestSlot waits for a rapid test slot and returns true holding
+// it, or returns false without one when recent tests show holepunching is
+// failing and the site should be relayed untested (see rapid_history.go).
+// A site already waiting for a slot when skipping starts stops waiting.
+func (pm *PeerManager) acquireRapidTestSlot() bool {
+	for {
+		decision, skipStarted := pm.rapidTests.decide(time.Now())
+		switch decision {
+		case rapidTestSkip:
+			return false
+		case rapidTestSample:
+			pm.rapidTestSem <- struct{}{}
+			return true
+		}
+		select {
+		case pm.rapidTestSem <- struct{}{}:
+			return true
+		case <-skipStarted:
+		}
 	}
 }
 

@@ -263,22 +263,20 @@ func (o *Olm) handleWgPeerRelay(msg websocket.WSMessage) {
 		chainIds = []string{relayData.ChainId}
 	}
 
-	monitor := pm.GetPeerMonitor()
+	// Stop the retries first: the per-site work below takes a while for a
+	// batch of thousands, and this runs on the websocket read loop.
+	if monitor := pm.GetPeerMonitor(); monitor != nil {
+		cancelChains(chainIds, len(siteIds), monitor.CancelRelaySend)
+	}
 
+	resolve := o.endpointResolver()
 	for i, siteId := range siteIds {
-		var relayEndpoint, chainId string
+		var relayEndpoint string
 		if i < len(relayEndpoints) {
 			relayEndpoint = relayEndpoints[i]
 		}
-		if i < len(chainIds) {
-			chainId = chainIds[i]
-		}
 
-		if monitor != nil {
-			monitor.CancelRelaySend(chainId)
-		}
-
-		primaryRelay, err := util.ResolveDomainUpstream(relayEndpoint, o.tunnelConfig.PublicDNS)
+		primaryRelay, err := resolve(relayEndpoint)
 		if err != nil {
 			logger.Error("Failed to resolve primary relay endpoint for site %d: %v", siteId, err)
 			continue
@@ -288,6 +286,40 @@ func (o *Olm) handleWgPeerRelay(msg websocket.WSMessage) {
 		o.apiServer.UpdatePeerRelayStatus(siteId, relayEndpoint, true)
 
 		pm.RelayPeer(siteId, primaryRelay, relayData.RelayPort)
+	}
+}
+
+// cancelChains acknowledges the chainId of each of a reply's sites. A site
+// without one (a reply from an older server) gets the empty chainId, which
+// cancels everything pending.
+func cancelChains(chainIds []string, sites int, cancel func(chainId string)) {
+	for i := 0; i < sites; i++ {
+		var chainId string
+		if i < len(chainIds) {
+			chainId = chainIds[i]
+		}
+		cancel(chainId)
+		if chainId == "" {
+			return // everything is cancelled already
+		}
+	}
+}
+
+// endpointResolver returns a resolver that looks each endpoint up once, for a
+// batched reply where thousands of sites share a handful of relay hosts.
+func (o *Olm) endpointResolver() func(endpoint string) (string, error) {
+	type result struct {
+		addr string
+		err  error
+	}
+	cache := make(map[string]result)
+	return func(endpoint string) (string, error) {
+		if r, ok := cache[endpoint]; ok {
+			return r.addr, r.err
+		}
+		addr, err := util.ResolveDomainUpstream(endpoint, o.tunnelConfig.PublicDNS)
+		cache[endpoint] = result{addr, err}
+		return addr, err
 	}
 }
 
@@ -326,22 +358,18 @@ func (o *Olm) handleWgPeerUnrelay(msg websocket.WSMessage) {
 		chainIds = []string{relayData.ChainId}
 	}
 
-	monitor := pm.GetPeerMonitor()
+	if monitor := pm.GetPeerMonitor(); monitor != nil {
+		cancelChains(chainIds, len(siteIds), monitor.CancelRelaySend)
+	}
 
+	resolve := o.endpointResolver()
 	for i, siteId := range siteIds {
-		var endpoint, chainId string
+		var endpoint string
 		if i < len(endpoints) {
 			endpoint = endpoints[i]
 		}
-		if i < len(chainIds) {
-			chainId = chainIds[i]
-		}
 
-		if monitor != nil {
-			monitor.CancelRelaySend(chainId)
-		}
-
-		primaryRelay, err := util.ResolveDomainUpstream(endpoint, o.tunnelConfig.PublicDNS)
+		primaryRelay, err := resolve(endpoint)
 		if err != nil {
 			logger.Warn("Failed to resolve primary relay endpoint for site %d: %v", siteId, err)
 		}
