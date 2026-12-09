@@ -22,9 +22,9 @@ func TestLocalDNSTargets(t *testing.T) {
 	}, ifaces, tunnelIP)
 
 	want := []localDNSTarget{
-		{server: "10.20.32.1:53", iface: "eth0"},
 		{server: "192.168.1.1:53"},
 		{server: "100.64.128.1:53"},
+		{server: "10.20.32.1:53", iface: "eth0"},
 		{server: "not-an-address"},
 	}
 	if !slices.Equal(got, want) {

@@ -81,24 +81,16 @@ func attachedInterface(ifaces []hostInterface, addr, tunnelIP netip.Addr) (strin
 }
 
 // localDNSTargets pairs each server ("host:port") with its attached
-// interface and puts servers on an attached subnet first, keeping the order
-// within each group, so a stale server from a previous network does not
-// delay every query by a timeout.
+// interface, keeping the system order.
 func localDNSTargets(servers []string, ifaces []hostInterface, tunnelIP netip.Addr) []localDNSTarget {
-	var attached, other []localDNSTarget
-	for _, server := range servers {
-		addrPort, err := netip.ParseAddrPort(server)
-		if err != nil {
-			other = append(other, localDNSTarget{server: server})
-			continue
-		}
-		if iface, ok := attachedInterface(ifaces, addrPort.Addr().Unmap(), tunnelIP); ok {
-			attached = append(attached, localDNSTarget{server: server, iface: iface})
-		} else {
-			other = append(other, localDNSTarget{server: server})
+	targets := make([]localDNSTarget, len(servers))
+	for i, server := range servers {
+		targets[i].server = server
+		if addrPort, err := netip.ParseAddrPort(server); err == nil {
+			targets[i].iface, _ = attachedInterface(ifaces, addrPort.Addr().Unmap(), tunnelIP)
 		}
 	}
-	return append(attached, other...)
+	return targets
 }
 
 // queryLocalDNS sends a query to a local DNS server. With iface set, the
