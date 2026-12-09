@@ -838,8 +838,8 @@ func (p *DNSProxy) forwardToLocalDNS(query *dns.Msg) *dns.Msg {
 	}
 
 	var lastErr error
-	for _, server := range servers {
-		response, err := p.queryUpstreamDirect(server, query, 2*time.Second)
+	for _, target := range localDNSTargets(servers, hostInterfaces(), p.tunnelIP) {
+		response, err := queryLocalDNS(target, query, 2*time.Second)
 		if err == nil {
 			return response
 		}
