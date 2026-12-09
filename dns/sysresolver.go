@@ -246,11 +246,16 @@ func filterUnreachable(servers []string) []string {
 // reachable (which could itself be blocked/filtered independently of whether
 // the resolver works). The returned error is kept (rather than just a bool) so
 // callers can log why a candidate was rejected (unreachable route, timeout, etc.).
+//
+// The probe is bound like a forwarded query, so a server on an attached
+// subnet passes even when a tunnel route to its address is already
+// installed. The monitor does not know the tunnel IP, which only matters for
+// a server inside the tunnel's own subnet, reached through the tunnel either way.
 func probeDNSServerErr(server string) (bool, error) {
-	client := &dns.Client{Timeout: dnsHealthCheckTimeout}
 	msg := new(dns.Msg)
 	msg.SetQuestion(".", dns.TypeNS)
-	_, _, err := client.Exchange(msg, server)
+	target := localDNSTargets([]string{server}, hostInterfaces(), netip.Addr{})[0]
+	_, err := queryLocalDNS(target, msg, dnsHealthCheckTimeout)
 	return err == nil, err
 }
 
