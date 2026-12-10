@@ -212,8 +212,25 @@ func (c *Client) TestPeerConnection(ctx context.Context) (bool, time.Duration) {
 			// Set read deadline
 			c.conn.SetReadDeadline(time.Now().Add(c.timeout))
 
-			// Wait for response
-			n, err := c.conn.Read(responseBuffer)
+			// Wait for the reply to this packet. A reply to an earlier probe
+			// that arrived after its own deadline (common while the first
+			// handshake through a relay completes) is still queued on the
+			// socket; taking it as this probe's reply would report an RTT as
+			// long as the gap between probes, and every probe after would
+			// read the previous one's reply.
+			var n int
+			for {
+				n, err = c.conn.Read(responseBuffer)
+				if err != nil || n != packetSize {
+					break
+				}
+				if binary.BigEndian.Uint32(responseBuffer[0:4]) == magicHeader &&
+					responseBuffer[4] == packetTypeResponse &&
+					int64(binary.BigEndian.Uint64(responseBuffer[5:13])) != timestamp {
+					continue // reply to an earlier probe
+				}
+				break
+			}
 			c.connLock.Unlock()
 
 			if err != nil {

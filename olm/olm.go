@@ -132,6 +132,13 @@ type Olm struct {
 	controlBypassEndpoints map[string]bool
 	controlBypassMu        sync.Mutex
 
+	// physicalBind* keep the shared UDP socket pinned to the physical
+	// default-route interface where the platform supports it (see
+	// physical_bind.go). Guarded by physicalBindMu.
+	physicalBindMu     sync.Mutex
+	physicalBindCancel context.CancelFunc
+	physicalBindPin    interfacePin
+
 	// primaryTunnelIP is the site tunnel's own address (wgData.TunnelIP), set once
 	// per connect in handleConnect. It's the interface's first/primary address -
 	// on macOS/iOS NetworkExtension, an unbound outbound socket's source gets
@@ -256,6 +263,9 @@ func (o *Olm) initTunnelInfo(clientID string) error {
 		return fmt.Errorf("failed to create UDP socket: %w", err)
 	}
 
+	// Pin before anything is sent so no packet can be routed into the tunnel.
+	o.pinToPhysicalInterface(udpConn, o.tunnelConfig.InterfaceName)
+
 	sharedBind, err := bind.New(udpConn)
 	if err != nil {
 		_ = udpConn.Close()
@@ -263,6 +273,7 @@ func (o *Olm) initTunnelInfo(clientID string) error {
 	}
 
 	o.sharedBind = sharedBind
+	o.startPhysicalBindWatcher(sharedBind, o.tunnelConfig.InterfaceName)
 
 	// Add a reference for the hole punch senders (creator already has one reference for WireGuard)
 	sharedBind.AddRef()
@@ -1138,6 +1149,8 @@ func (o *Olm) Close() {
 		o.dev = nil
 	}
 
+	o.stopPhysicalBindWatcher()
+
 	// Release the hole punch reference to the shared bind (WireGuard already
 	// released its reference via dev.Close())
 	if o.sharedBind != nil {
@@ -1498,6 +1511,8 @@ func (o *Olm) RebindSocket() error {
 	} else {
 		newPort = currentPort
 	}
+
+	o.pinToPhysicalInterface(newConn, o.tunnelConfig.InterfaceName)
 
 	// Rebind the shared bind with the new connection
 	if err := o.sharedBind.Rebind(newConn); err != nil {

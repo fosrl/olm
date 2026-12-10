@@ -23,6 +23,9 @@ type SiteConfig struct {
 	// ActiveLocalEndpoint tracks the local network endpoint currently in use for this
 	// peer, if any. Not part of the wire protocol; set internally by the PeerManager.
 	ActiveLocalEndpoint string `json:"-"`
+	// RelayPort is the port of RelayEndpoint the peer was last pointed at.
+	// Not part of the wire protocol; set internally by the PeerManager.
+	RelayPort uint16 `json:"-"`
 }
 
 type Alias struct {
