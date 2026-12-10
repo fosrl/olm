@@ -14,7 +14,8 @@ import (
 // of more specific routes. Unlike SO_BINDTODEVICE it does not filter
 // received packets, so a reply arriving on another interface in the same
 // subnet still reaches the socket. A failure is logged and leaves the
-// socket unbound.
+// socket unbound. Connected sockets honour it from Linux 6.1 (IPv4) and
+// 6.2 (IPv6); older kernels ignore it and follow the routing table.
 func bindToInterface(c syscall.RawConn, iface, address string) error {
 	ifi, err := net.InterfaceByName(iface)
 	if err != nil {
