@@ -2,7 +2,7 @@ package dns
 
 import (
 	"net/netip"
-	"slices"
+	"reflect"
 	"testing"
 )
 
@@ -11,6 +11,7 @@ func TestLocalDNSTargets(t *testing.T) {
 	ifaces := []hostInterface{
 		{name: "eth0", prefixes: []netip.Prefix{netip.MustParsePrefix("10.20.40.15/19")}},
 		{name: "wlan0", prefixes: []netip.Prefix{netip.MustParsePrefix("10.20.33.20/16")}},
+		{name: "eth1", prefixes: []netip.Prefix{netip.MustParsePrefix("10.20.40.16/19")}},
 		{name: "tun0", prefixes: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/17")}},
 	}
 
@@ -24,10 +25,14 @@ func TestLocalDNSTargets(t *testing.T) {
 	want := []localDNSTarget{
 		{server: "192.168.1.1:53"},
 		{server: "100.64.128.1:53"},
-		{server: "10.20.32.1:53", iface: "eth0"},
+		{server: "10.20.32.1:53", iface: "eth0", sources: []netip.Addr{
+			netip.MustParseAddr("10.20.40.15"),
+			netip.MustParseAddr("10.20.33.20"),
+			netip.MustParseAddr("10.20.40.16"),
+		}},
 		{server: "not-an-address"},
 	}
-	if !slices.Equal(got, want) {
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("localDNSTargets() = %+v, want %+v", got, want)
 	}
 }
