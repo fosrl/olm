@@ -453,7 +453,7 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 	// both the blocklists and Pangolin aliases.
 	if isDoHCanary(question.Name) {
 		logger.Debug("Answering NXDOMAIN for the Firefox DoH canary %s", question.Name)
-		p.writeResponse(udpConn, clientAddr, blockedResponse(msg))
+		p.writeResponse(udpConn, clientAddr, msg, blockedResponse(msg))
 		return
 	}
 
@@ -470,14 +470,7 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 			logger.Debug("Blocking DNS query for %s", question.Name)
 			response = blockedResponse(msg)
 		}
-		responseData, err := response.Pack()
-		if err != nil {
-			logger.Error("Failed to pack blocked DNS response: %v", err)
-			return
-		}
-		if _, err := udpConn.WriteTo(responseData, clientAddr); err != nil {
-			logger.Error("Failed to send blocked DNS response: %v", err)
-		}
+		p.writeResponse(udpConn, clientAddr, msg, response)
 		return
 	}
 
@@ -493,14 +486,7 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 			logger.Error("Failed to get DNS response for %s from local DNS", question.Name)
 			return
 		}
-		responseData, err := response.Pack()
-		if err != nil {
-			logger.Error("Failed to pack DNS response: %v", err)
-			return
-		}
-		if _, err := udpConn.WriteTo(responseData, clientAddr); err != nil {
-			logger.Error("Failed to send DNS response: %v", err)
-		}
+		p.writeResponse(udpConn, clientAddr, msg, response)
 		return
 	}
 
@@ -531,17 +517,7 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 		return
 	}
 
-	// Pack and send response
-	responseData, err := response.Pack()
-	if err != nil {
-		logger.Error("Failed to pack DNS response: %v", err)
-		return
-	}
-
-	_, err = udpConn.WriteTo(responseData, clientAddr)
-	if err != nil {
-		logger.Error("Failed to send DNS response: %v", err)
-	}
+	p.writeResponse(udpConn, clientAddr, msg, response)
 }
 
 // firefoxDoHCanary is the domain Firefox looks up to decide whether the
@@ -553,7 +529,19 @@ func isDoHCanary(name string) bool {
 	return strings.EqualFold(name, firefoxDoHCanary)
 }
 
-func (p *DNSProxy) writeResponse(udpConn *gonet.UDPConn, clientAddr net.Addr, response *dns.Msg) {
+// writeResponse sends response to the client over UDP. The reply is compressed
+// and kept within the size the client can receive: 512 bytes, or the larger
+// size advertised with EDNS0. Records that do not fit are dropped and the TC
+// bit is set.
+func (p *DNSProxy) writeResponse(udpConn *gonet.UDPConn, clientAddr net.Addr, query, response *dns.Msg) {
+	size := dns.MinMsgSize
+	if opt := query.IsEdns0(); opt != nil {
+		size = int(opt.UDPSize())
+	}
+	response.Truncate(size)
+	// Truncate turns compression off when the message fits without it.
+	response.Compress = true
+
 	responseData, err := response.Pack()
 	if err != nil {
 		logger.Error("Failed to pack DNS response: %v", err)
