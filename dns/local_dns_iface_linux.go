@@ -5,22 +5,24 @@ import (
 	"net"
 	"syscall"
 
-	"github.com/fosrl/newt/logger"
 	"golang.org/x/sys/unix"
 )
 
-// bindToInterface binds the socket to iface with IP_UNICAST_IF
-// (IPV6_UNICAST_IF for IPv6), so the kernel sends through iface regardless
-// of more specific routes. Unlike SO_BINDTODEVICE it does not filter
-// received packets, so a reply arriving on another interface in the same
-// subnet still reaches the socket. A failure is logged and leaves the
-// socket unbound. Connected sockets honour it from Linux 6.1 (IPv4) and
-// 6.2 (IPv6); older kernels ignore it and follow the routing table.
-func bindToInterface(c syscall.RawConn, iface, address string) error {
+// interfaceBindings tries IP_UNICAST_IF first: it steers egress through
+// iface but, unlike SO_BINDTODEVICE, still accepts replies that arrive on
+// another interface in the same subnet. Connected sockets honour it from
+// Linux 6.1 (IPv4) and 6.2 (IPv6); older kernels ignore it, and
+// dialLocalDNS then falls back to SO_BINDTODEVICE.
+var interfaceBindings = []interfaceBinding{
+	{name: "IP_UNICAST_IF", bind: bindUnicastIf},
+	{name: "SO_BINDTODEVICE", bind: bindToDevice},
+}
+
+// bindUnicastIf sets IP_UNICAST_IF (IPV6_UNICAST_IF for IPv6) to iface.
+func bindUnicastIf(c syscall.RawConn, iface, address string) error {
 	ifi, err := net.InterfaceByName(iface)
 	if err != nil {
-		logger.Debug("Could not bind local DNS query to %s, sending unbound: %v", iface, err)
-		return nil
+		return err
 	}
 	level, opt := unix.IPPROTO_IP, unix.IP_UNICAST_IF
 	if isIPv6Address(address) {
@@ -30,15 +32,23 @@ func bindToInterface(c syscall.RawConn, iface, address string) error {
 	var b [4]byte
 	binary.BigEndian.PutUint32(b[:], uint32(ifi.Index))
 	value := int(int32(binary.NativeEndian.Uint32(b[:])))
+	return setsockopt(c, func(fd int) error {
+		return unix.SetsockoptInt(fd, level, opt, value)
+	})
+}
 
+// bindToDevice sets SO_BINDTODEVICE to iface, which needs CAP_NET_RAW
+// before Linux 5.7.
+func bindToDevice(c syscall.RawConn, iface, _ string) error {
+	return setsockopt(c, func(fd int) error {
+		return unix.SetsockoptString(fd, unix.SOL_SOCKET, unix.SO_BINDTODEVICE, iface)
+	})
+}
+
+func setsockopt(c syscall.RawConn, set func(fd int) error) error {
 	var sockErr error
-	if err := c.Control(func(fd uintptr) {
-		sockErr = unix.SetsockoptInt(int(fd), level, opt, value)
-	}); err != nil {
+	if err := c.Control(func(fd uintptr) { sockErr = set(int(fd)) }); err != nil {
 		return err
 	}
-	if sockErr != nil {
-		logger.Debug("Could not bind local DNS query to %s, sending unbound: %v", iface, sockErr)
-	}
-	return nil
+	return sockErr
 }

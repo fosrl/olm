@@ -5,7 +5,6 @@ import (
 	"net"
 	"syscall"
 
-	"github.com/fosrl/newt/logger"
 	"golang.org/x/sys/windows"
 )
 
@@ -15,14 +14,16 @@ const (
 	ipv6UnicastIf = 31
 )
 
-// bindToInterface binds the socket to iface with IP_UNICAST_IF
-// (IPV6_UNICAST_IF for IPv6), so Windows sends through iface regardless of
-// more specific routes. A failure is logged and leaves the socket unbound.
-func bindToInterface(c syscall.RawConn, iface, address string) error {
+var interfaceBindings = []interfaceBinding{
+	{name: "IP_UNICAST_IF", bind: bindUnicastIf},
+}
+
+// bindUnicastIf sets IP_UNICAST_IF (IPV6_UNICAST_IF for IPv6) to iface, so
+// Windows sends through iface regardless of more specific routes.
+func bindUnicastIf(c syscall.RawConn, iface, address string) error {
 	ifi, err := net.InterfaceByName(iface)
 	if err != nil {
-		logger.Debug("Could not bind local DNS query to %s, sending unbound: %v", iface, err)
-		return nil
+		return err
 	}
 	level, opt, value := windows.IPPROTO_IPV6, ipv6UnicastIf, ifi.Index
 	if !isIPv6Address(address) {
@@ -37,8 +38,5 @@ func bindToInterface(c syscall.RawConn, iface, address string) error {
 	}); err != nil {
 		return err
 	}
-	if sockErr != nil {
-		logger.Debug("Could not bind local DNS query to %s, sending unbound: %v", iface, sockErr)
-	}
-	return nil
+	return sockErr
 }

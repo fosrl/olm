@@ -2,9 +2,6 @@
 
 package dns
 
-import "syscall"
-
-// bindToInterface leaves the socket unbound on this platform.
-func bindToInterface(c syscall.RawConn, iface, address string) error {
-	return nil
-}
+// interfaceBindings is empty on this platform, so local DNS queries are
+// sent unbound.
+var interfaceBindings []interfaceBinding
