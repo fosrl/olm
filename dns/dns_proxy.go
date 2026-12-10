@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -142,8 +143,8 @@ func NewDNSProxy(middleDevice *device.MiddleDevice, mtu int, utilitySubnet strin
 		proxy.tunnelIP = addr
 	}
 
-	// Create gvisor netstack for receiving DNS queries. TCP is for the block
-	// page server (see ListenTCP).
+	// Create gvisor netstack for receiving DNS queries. TCP is for DNS over
+	// TCP and the block page server (see ListenTCP).
 	stackOpts := stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol, tcp.NewProtocol},
@@ -279,9 +280,10 @@ func (p *DNSProxy) Start() error {
 	// Install packet filter rule
 	p.middleDevice.AddRule(p.proxyIP, p.handlePacket)
 
-	// Start DNS listener
-	p.wg.Add(2)
+	// Start DNS listeners
+	p.wg.Add(3)
 	go p.runDNSListener()
+	go p.runTCPDNSListener()
 	go p.runPacketSender()
 
 	// Start tunnel packet sender if tunnel DNS is enabled
@@ -345,9 +347,9 @@ func (p *DNSProxy) handlePacket(packet []byte) bool {
 		return false // Don't drop, malformed
 	}
 
-	// UDP 53 is DNS. All TCP goes to the netstack: the block page server
-	// listens there (see ListenTCP), and closed ports get a reset right away
-	// instead of the connection hanging.
+	// UDP 53 is DNS. All TCP goes to the netstack: DNS over TCP and the block
+	// page server listen there (see ListenTCP), and closed ports get a reset
+	// right away instead of the connection hanging.
 	proto, ok := util.GetProtocol(packet)
 	if !ok || (proto != 17 && proto != 6) { // 17 = UDP, 6 = TCP
 		return false
@@ -431,18 +433,88 @@ func (p *DNSProxy) runDNSListener() {
 	}
 }
 
-// handleDNSQuery processes a DNS query, checking local records first, then forwarding upstream
+// tcpIdleTimeout is how long a DNS over TCP connection may stay open
+// without a query, and how long writing an answer may take.
+const tcpIdleTimeout = 10 * time.Second
+
+// runTCPDNSListener answers DNS over TCP on port 53, which is where clients
+// retry when an answer over UDP comes back truncated.
+func (p *DNSProxy) runTCPDNSListener() {
+	defer p.wg.Done()
+
+	ln, err := p.ListenTCP(DNSPort)
+	if err != nil {
+		logger.Error("Failed to create DNS TCP listener: %v", err)
+		return
+	}
+	defer ln.Close()
+	stop := context.AfterFunc(p.ctx, func() { ln.Close() })
+	defer stop()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if p.ctx.Err() == nil {
+				logger.Error("DNS TCP accept error: %v", err)
+			}
+			return
+		}
+		p.wg.Add(1)
+		go p.serveDNSOverTCP(conn)
+	}
+}
+
+// serveDNSOverTCP answers the queries on one TCP connection in turn. An
+// answer is sent whole, compressed, unless it exceeds the 65535 bytes a DNS
+// message can hold.
+func (p *DNSProxy) serveDNSOverTCP(conn net.Conn) {
+	defer p.wg.Done()
+	defer conn.Close()
+	stop := context.AfterFunc(p.ctx, func() { conn.Close() })
+	defer stop()
+
+	co := &dns.Conn{Conn: conn}
+	for {
+		conn.SetReadDeadline(time.Now().Add(tcpIdleTimeout))
+		msg, err := co.ReadMsg()
+		if err != nil {
+			return
+		}
+		response := p.resolve(msg)
+		if response == nil {
+			return
+		}
+		response.Truncate(dns.MaxMsgSize)
+		response.Compress = true
+		conn.SetWriteDeadline(time.Now().Add(tcpIdleTimeout))
+		if err := co.WriteMsg(response); err != nil {
+			logger.Debug("Failed to send DNS response over TCP: %v", err)
+			return
+		}
+	}
+}
+
+// handleDNSQuery answers a query received over UDP.
 func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clientAddr net.Addr) {
-	// Parse the DNS query
 	msg := new(dns.Msg)
 	if err := msg.Unpack(queryData); err != nil {
 		logger.Error("Failed to parse DNS query: %v", err)
 		return
 	}
+	if response := p.resolve(msg); response != nil {
+		p.writeResponse(udpConn, clientAddr, msg, response)
+	}
+}
 
+// resolve answers a query, whichever transport it arrived on: blocked names
+// first, then the host's own DNS servers for names outside matchDomains,
+// then local records, then the upstream servers. When no server answers it
+// returns SERVFAIL, so the client can move on instead of waiting for its
+// own timeout. It returns nil only for a query with no question.
+func (p *DNSProxy) resolve(msg *dns.Msg) *dns.Msg {
 	if len(msg.Question) == 0 {
 		logger.Debug("DNS query has no questions")
-		return
+		return nil
 	}
 
 	question := msg.Question[0]
@@ -453,8 +525,7 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 	// both the blocklists and Pangolin aliases.
 	if isDoHCanary(question.Name) {
 		logger.Debug("Answering NXDOMAIN for the Firefox DoH canary %s", question.Name)
-		p.writeResponse(udpConn, clientAddr, msg, blockedResponse(msg))
-		return
+		return blockedResponse(msg)
 	}
 
 	// Blocked names are refused before anything else, including names that
@@ -462,16 +533,12 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 	if decision := p.blockDecision(question.Name); decision != notBlocked {
 		p.blockedCount.Add(1)
 		p.logQuery(question.Name, QueryActionBlocked)
-		var response *dns.Msg
 		if decision == blockWithPage {
 			logger.Debug("Sending DNS query for %s to the block page", question.Name)
-			response = p.blockPageResponse(msg, question)
-		} else {
-			logger.Debug("Blocking DNS query for %s", question.Name)
-			response = blockedResponse(msg)
+			return p.blockPageResponse(msg, question)
 		}
-		p.writeResponse(udpConn, clientAddr, msg, response)
-		return
+		logger.Debug("Blocking DNS query for %s", question.Name)
+		return blockedResponse(msg)
 	}
 
 	p.logQuery(question.Name, QueryActionAllowed)
@@ -481,13 +548,12 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 	// send it straight to the host's own system DNS servers.
 	if !p.matchesConfiguredDomains(question.Name) {
 		logger.Debug("Query for %s does not match configured domains, forwarding to local DNS %v", question.Name, p.getLocalDNS())
-		response := p.forwardToLocalDNS(msg)
+		response := forwardWithEDNS(msg, p.forwardToLocalDNS)
 		if response == nil {
 			logger.Error("Failed to get DNS response for %s from local DNS", question.Name)
-			return
+			return serverFailure(msg)
 		}
-		p.writeResponse(udpConn, clientAddr, msg, response)
-		return
+		return response
 	}
 
 	// Check if we have local records for this query
@@ -509,15 +575,50 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 	// If no local records, forward to upstream
 	if response == nil {
 		logger.Debug("No local record for %s, forwarding upstream to %v", question.Name, p.upstreamDNS)
-		response = p.forwardToUpstream(msg)
+		response = forwardWithEDNS(msg, p.forwardToUpstream)
 	}
 
 	if response == nil {
 		logger.Error("Failed to get DNS response for %s", question.Name)
-		return
+		return serverFailure(msg)
 	}
+	return response
+}
 
-	p.writeResponse(udpConn, clientAddr, msg, response)
+// forwardedUDPSize is the EDNS0 UDP payload size advertised to the servers
+// queries are forwarded to, the size DNS Flag Day 2020 recommends to avoid
+// IP fragmentation.
+const forwardedUDPSize = 1232
+
+// forwardWithEDNS forwards query with forward. A query without an EDNS0 OPT
+// record is sent with one, so a server does not truncate its answer to 512
+// bytes for the proxy (which reads larger replies, and truncates for the
+// client itself); the OPT record is then removed from the answer, because
+// the client did not ask for EDNS0.
+func forwardWithEDNS(query *dns.Msg, forward func(*dns.Msg) *dns.Msg) *dns.Msg {
+	if query.IsEdns0() != nil {
+		return forward(query)
+	}
+	withOPT := query.Copy()
+	withOPT.SetEdns0(forwardedUDPSize, false)
+	response := forward(withOPT)
+	if response != nil {
+		response.Extra = slices.DeleteFunc(response.Extra, func(rr dns.RR) bool {
+			return rr.Header().Rrtype == dns.TypeOPT
+		})
+		// An extended RCODE needs the OPT record to be sent.
+		if response.Rcode > 0xF {
+			response.Rcode = dns.RcodeServerFailure
+		}
+	}
+	return response
+}
+
+// serverFailure answers query with SERVFAIL.
+func serverFailure(query *dns.Msg) *dns.Msg {
+	response := new(dns.Msg)
+	response.SetRcode(query, dns.RcodeServerFailure)
+	return response
 }
 
 // firefoxDoHCanary is the domain Firefox looks up to decide whether the
@@ -880,15 +981,30 @@ func (p *DNSProxy) queryUpstream(server string, query *dns.Msg, timeout time.Dur
 	return p.queryUpstreamDirect(server, query, timeout)
 }
 
-// queryUpstreamDirect sends a DNS query to upstream server using miekg/dns directly (host networking)
+// queryUpstreamDirect sends a DNS query to upstream server using miekg/dns
+// directly (host networking). Replies are read up to dns.DefaultMsgSize
+// bytes even for a query without EDNS0, since some servers send more than
+// 512 bytes without setting TC. A truncated answer is retried over TCP; if
+// that fails, the truncated answer is returned.
 func (p *DNSProxy) queryUpstreamDirect(server string, query *dns.Msg, timeout time.Duration) (*dns.Msg, error) {
 	client := &dns.Client{
 		Timeout: timeout,
+		UDPSize: dns.DefaultMsgSize,
 	}
 
 	response, _, err := client.Exchange(query, server)
 	if err != nil {
 		return nil, err
+	}
+
+	if response.Truncated {
+		client.Net = "tcp"
+		tcpResponse, _, err := client.Exchange(query, server)
+		if err != nil {
+			logger.Debug("TCP retry of truncated answer from %s failed: %v", server, err)
+			return response, nil
+		}
+		return tcpResponse, nil
 	}
 
 	return response, nil
