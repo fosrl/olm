@@ -46,6 +46,21 @@ func (o *Olm) connectExitNode(cfg ExitNodeConfig) error {
 	if o.exitNode != nil && o.exitNode.PublicKey == cfg.PublicKey &&
 		o.exitNode.Endpoint == cfg.Endpoint && o.exitNode.ServerIP == cfg.ServerIP &&
 		o.exitNode.TunnelIP == cfg.TunnelIP {
+		// The peer is already set up, but its preshared key may have been added, changed or
+		// removed. Apply it on its own: leaving the old one would break the tunnel as soon
+		// as the exit node switches to the new one.
+		if o.exitNode.PresharedKey != cfg.PresharedKey {
+			presharedKey, err := peers.PresharedKeyHex(cfg.PresharedKey)
+			if err != nil {
+				return fmt.Errorf("exit node: %w", err)
+			}
+			pskConfig := fmt.Sprintf("public_key=%s\nupdate_only=true\npreshared_key=%s", util.FixKey(cfg.PublicKey), presharedKey)
+			if err := dev.IpcSet(pskConfig); err != nil {
+				return fmt.Errorf("failed to update exit node preshared key: %w", err)
+			}
+			o.exitNode.PresharedKey = cfg.PresharedKey
+			logger.Info("Already connected to exit node %s, updated its preshared key", cfg.PublicKey)
+		}
 		if !slicesEqual(o.exitNode.Aliases, cfg.Aliases) {
 			logger.Info("Already connected to exit node %s, updating aliases", cfg.PublicKey)
 			o.updateExitNodeAliasesLocked(cfg.Aliases)
@@ -76,6 +91,11 @@ func (o *Olm) connectExitNode(cfg ExitNodeConfig) error {
 		return fmt.Errorf("failed to resolve exit node endpoint: %w", err)
 	}
 
+	presharedKey, err := peers.PresharedKeyHex(cfg.PresharedKey)
+	if err != nil {
+		return fmt.Errorf("exit node: %w", err)
+	}
+
 	interfaceName := o.tunnelConfig.InterfaceName
 	tunnelIP := cfg.TunnelIP
 	if !strings.Contains(tunnelIP, "/") {
@@ -100,9 +120,10 @@ func (o *Olm) connectExitNode(cfg ExitNodeConfig) error {
 	allowedIP := strings.Split(cfg.ServerIP, "/")[0] + "/32"
 
 	wgConfig := fmt.Sprintf(`public_key=%s
+preshared_key=%s
 allowed_ip=%s
 endpoint=%s
-persistent_keepalive_interval=%d`, util.FixKey(cfg.PublicKey), allowedIP, resolvedEndpoint, persistentKeepalive)
+persistent_keepalive_interval=%d`, util.FixKey(cfg.PublicKey), presharedKey, allowedIP, resolvedEndpoint, persistentKeepalive)
 
 	if err := dev.IpcSet(wgConfig); err != nil {
 		return fmt.Errorf("failed to configure exit node peer: %w", err)
@@ -367,7 +388,7 @@ func stringSliceDiff(a, b []string) []string {
 // handleExitNodeConnect handles a server-initiated request to connect to (or switch to)
 // an exit node, delivered as a full ExitNodeConfig payload.
 func (o *Olm) handleExitNodeConnect(msg websocket.WSMessage) {
-	logger.Debug("Received exit node connect message: %v", msg.Data)
+	logger.Debug("Received exit node connect message: %v", peers.RedactSecrets(msg.Data))
 
 	if !o.tunnelRunning {
 		logger.Debug("Tunnel stopped, ignoring exit node connect message")

@@ -172,7 +172,7 @@ func (o *Olm) handleWgPeerUpdateData(msg websocket.WSMessage) {
 
 // Handler for syncing peer configuration - reconciles expected state with actual state
 func (o *Olm) handleSync(msg websocket.WSMessage) {
-	logger.Debug("Received sync message: %v", msg.Data)
+	logger.Debug("Received sync message: %v", peers.RedactSecrets(msg.Data))
 
 	if !o.registered {
 		logger.Warn("Not connected, ignoring sync request")
@@ -278,6 +278,11 @@ func (o *Olm) handleSync(msg websocket.WSMessage) {
 			if expectedSite.PublicKey != "" && expectedSite.PublicKey != currentSite.PublicKey {
 				needsUpdate = true
 			}
+			// The preshared key belongs to the public key, so it is only compared when
+			// the sync carries the site's public key.
+			if expectedSite.PublicKey != "" && expectedSite.PresharedKey != currentSite.PresharedKey {
+				needsUpdate = true
+			}
 			if expectedSite.ServerIP != "" && expectedSite.ServerIP != currentSite.ServerIP {
 				needsUpdate = true
 			}
@@ -306,6 +311,7 @@ func (o *Olm) handleSync(msg websocket.WSMessage) {
 				}
 				if expectedSite.PublicKey != "" {
 					siteConfig.PublicKey = expectedSite.PublicKey
+					siteConfig.PresharedKey = expectedSite.PresharedKey
 				}
 				if expectedSite.ServerIP != "" {
 					siteConfig.ServerIP = expectedSite.ServerIP

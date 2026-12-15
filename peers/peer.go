@@ -1,6 +1,8 @@
 package peers
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -9,6 +11,41 @@ import (
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
+
+// PresharedKeyHex converts an optional base64 WireGuard preshared key to the hex form the
+// UAPI expects. An empty key yields the all-zero key, which WireGuard treats as "no
+// preshared key", so the result can always be written as preshared_key=<hex> to set or
+// clear the key.
+func PresharedKeyHex(key string) (string, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return strings.Repeat("0", 64), nil
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(key)
+	if err != nil {
+		return "", fmt.Errorf("invalid preshared key: %w", err)
+	}
+	if len(decoded) != 32 {
+		return "", fmt.Errorf("invalid preshared key: got %d bytes, want 32", len(decoded))
+	}
+
+	return hex.EncodeToString(decoded), nil
+}
+
+// MergePresharedKey returns the preshared key a site peer should have after a partial update.
+// The key belongs to the public key: an update that carries one sets it, and an update that
+// changes the public key without carrying one clears it. Any other update (endpoint,
+// subnets, ...) leaves it alone.
+func MergePresharedKey(existing SiteConfig, update SiteConfig) string {
+	if update.PresharedKey != "" {
+		return update.PresharedKey
+	}
+	if update.PublicKey != "" && update.PublicKey != existing.PublicKey {
+		return ""
+	}
+	return existing.PresharedKey
+}
 
 // ConfigurePeer sets up or updates a peer within the WireGuard device.
 // If siteConfig.ActiveLocalEndpoint is set, it takes priority over both the relay and the
@@ -59,10 +96,18 @@ func ConfigurePeer(dev *device.Device, siteConfig SiteConfig, privateKey wgtypes
 		}
 	}
 
+	// Always write the preshared key, so that reconfiguring a peer without one clears a key
+	// left over from an earlier configuration.
+	presharedKey, err := PresharedKeyHex(siteConfig.PresharedKey)
+	if err != nil {
+		return fmt.Errorf("site %d: %w", siteConfig.SiteId, err)
+	}
+
 	// Construct WireGuard config for this peer
 	var configBuilder strings.Builder
 	configBuilder.WriteString(fmt.Sprintf("private_key=%s\n", util.FixKey(privateKey.String())))
 	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", util.FixKey(siteConfig.PublicKey)))
+	configBuilder.WriteString(fmt.Sprintf("preshared_key=%s\n", presharedKey))
 
 	// Add each allowed IP separately
 	for _, allowedIP := range allowedIPs {
@@ -73,7 +118,7 @@ func ConfigurePeer(dev *device.Device, siteConfig SiteConfig, privateKey wgtypes
 	configBuilder.WriteString(fmt.Sprintf("persistent_keepalive_interval=%d\n", persistentKeepalive))
 
 	config := configBuilder.String()
-	logger.Debug("Configuring peer with config: %s", config)
+	logger.Debug("Configuring peer with config: %s", redactUAPIConfig(config))
 
 	if err := dev.IpcSet(config); err != nil {
 		return fmt.Errorf("failed to configure WireGuard peer: %v", err)

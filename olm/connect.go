@@ -29,7 +29,7 @@ type OlmErrorData struct {
 }
 
 func (o *Olm) handleConnect(msg websocket.WSMessage) {
-	logger.Debug("Received message: %v", msg.Data)
+	logger.Debug("Received message: %v", peers.RedactSecrets(msg.Data))
 
 	// Check if tunnel is still running
 	if !o.tunnelRunning {

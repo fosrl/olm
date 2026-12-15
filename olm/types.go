@@ -44,6 +44,9 @@ type ExitNodeConfig struct {
 	ServerIP  string   `json:"serverIP"`
 	TunnelIP  string   `json:"tunnelIP"`
 	Aliases   []string `json:"aliases,omitempty"`
+	// PresharedKey is an optional WireGuard preshared key (base64) for the tunnel to the
+	// exit node. Empty means no preshared key.
+	PresharedKey string `json:"presharedKey,omitempty"`
 }
 
 // ExitNodeUpdateData describes a change to data associated with the currently
