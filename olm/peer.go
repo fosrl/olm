@@ -13,7 +13,7 @@ import (
 )
 
 func (o *Olm) handleWgPeerAdd(msg websocket.WSMessage) {
-	logger.Debug("Received add-peer message: %v", msg.Data)
+	logger.Debug("Received add-peer message: %v", peers.RedactSecrets(msg.Data))
 
 	// Check if tunnel is still running
 	if !o.tunnelRunning {
@@ -147,7 +147,7 @@ func (o *Olm) handleWgPeerRemove(msg websocket.WSMessage) {
 }
 
 func (o *Olm) handleWgPeerUpdate(msg websocket.WSMessage) {
-	logger.Debug("Received update-peer message: %v", msg.Data)
+	logger.Debug("Received update-peer message: %v", peers.RedactSecrets(msg.Data))
 
 	// Check if tunnel is still running
 	if !o.tunnelRunning {
@@ -198,6 +198,7 @@ func (o *Olm) handleWgPeerUpdate(msg websocket.WSMessage) {
 	if updateData.PublicKey != "" {
 		siteConfig.PublicKey = updateData.PublicKey
 	}
+	siteConfig.PresharedKey = peers.MergePresharedKey(existingPeer, updateData)
 	if updateData.ServerIP != "" {
 		siteConfig.ServerIP = updateData.ServerIP
 	}

@@ -19,6 +19,11 @@ type SiteConfig struct {
 	RemoteSubnets  []string `json:"remoteSubnets,omitempty"` // optional, array of subnets that this site can access
 	AllowedIps     []string `json:"allowedIps,omitempty"`    // optional, array of allowed IPs for the peer
 	Aliases        []Alias  `json:"aliases,omitempty"`       // optional, array of alias configurations
+	// PresharedKey is an optional WireGuard preshared key (base64) shared with the site.
+	// It belongs to PublicKey: the full site config (connect, sync, peer add) always carries
+	// the key that goes with the public key, and an empty value then means "no preshared key".
+	// A partial update only changes it when it carries one or changes the public key.
+	PresharedKey string `json:"presharedKey,omitempty"`
 
 	// ActiveLocalEndpoint tracks the local network endpoint currently in use for this
 	// peer, if any. Not part of the wire protocol; set internally by the PeerManager.
