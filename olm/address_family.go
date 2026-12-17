@@ -7,25 +7,15 @@ import (
 
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/nat64"
+	"github.com/fosrl/newt/util"
 )
 
-// Probe destinations for hasRoute. Connecting a UDP socket only looks up a
-// route; nothing is sent.
+// Probe destinations for util.HasRoute, which only looks up a route; nothing
+// is sent.
 var (
-	routeProbeIPv4 = &net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 53}
-	routeProbeIPv6 = &net.UDPAddr{IP: net.ParseIP("2606:4700:4700::1111"), Port: 53}
+	routeProbeIPv4 = net.IPv4(1, 1, 1, 1)
+	routeProbeIPv6 = net.ParseIP("2606:4700:4700::1111")
 )
-
-// hasRoute reports whether this process can currently send to addr's address
-// family, by connecting (not sending on) a UDP socket of that family.
-func hasRoute(network string, addr *net.UDPAddr) bool {
-	conn, err := net.DialUDP(network, nil, addr)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
 
 // sharedBindNetwork returns the network family to use for the shared UDP
 // socket (WireGuard + hole punch traffic). Everywhere but Windows this is
@@ -59,7 +49,7 @@ func sharedBindNetwork() string {
 	case "windows":
 		return "udp4"
 	case "darwin", "ios":
-		if hasRoute("udp4", routeProbeIPv4) && !hasRoute("udp6", routeProbeIPv6) {
+		if util.HasRoute(routeProbeIPv4) && !util.HasRoute(routeProbeIPv6) {
 			logger.Info("Network has IPv4 but no IPv6 route, binding the shared UDP socket IPv4-only")
 			return "udp4"
 		}

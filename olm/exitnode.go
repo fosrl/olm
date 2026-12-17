@@ -69,14 +69,11 @@ func (o *Olm) connectExitNode(cfg ExitNodeConfig) error {
 		}
 	}
 
-	endpoint := cfg.Endpoint
-	if !strings.Contains(endpoint, ":") {
-		relayPort := cfg.RelayPort
-		if relayPort == 0 {
-			relayPort = 21820
-		}
-		endpoint = fmt.Sprintf("%s:%d", endpoint, relayPort)
+	relayPort := cfg.RelayPort
+	if relayPort == 0 {
+		relayPort = 21820
 	}
+	endpoint := util.WithDefaultPort(cfg.Endpoint, int(relayPort))
 
 	resolvedEndpoint, err := util.ResolveDomain(endpoint)
 	if err != nil {

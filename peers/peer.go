@@ -187,8 +187,5 @@ func UpdatePersistentKeepalive(dev *device.Device, publicKey string, interval in
 }
 
 func formatEndpoint(endpoint string) string {
-	if strings.Contains(endpoint, ":") {
-		return endpoint
-	}
-	return endpoint + ":51820"
+	return util.WithDefaultPort(endpoint, 51820)
 }
