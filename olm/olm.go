@@ -138,6 +138,14 @@ type Olm struct {
 	physicalBindCancel context.CancelFunc
 	physicalBindPin    interfacePin
 
+	// endpointFamily* run the watcher that picks exit node addresses again
+	// when the host's address families change (see endpoint_family.go).
+	// endpointRefreshMu serializes the refreshes themselves.
+	endpointFamilyMu     sync.Mutex
+	endpointFamilyCancel context.CancelFunc
+	lastFamilies         util.Families
+	endpointRefreshMu    sync.Mutex
+
 	// primaryTunnelIP is the site tunnel's own address (wgData.TunnelIP), set once
 	// per connect in handleConnect. It's the interface's first/primary address -
 	// on macOS/iOS NetworkExtension, an unbound outbound socket's source gets
@@ -249,6 +257,7 @@ func (o *Olm) initTunnelInfo(clientID string) error {
 
 	o.sharedBind = sharedBind
 	o.startPhysicalBindWatcher(sharedBind, o.tunnelConfig.InterfaceName)
+	o.startEndpointFamilyWatcher()
 
 	// Add a reference for the hole punch senders (creator already has one reference for WireGuard)
 	sharedBind.AddRef()
@@ -1125,6 +1134,7 @@ func (o *Olm) Close() {
 	}
 
 	o.stopPhysicalBindWatcher()
+	o.stopEndpointFamilyWatcher()
 
 	// Release the hole punch reference to the shared bind (WireGuard already
 	// released its reference via dev.Close())
@@ -1505,6 +1515,15 @@ func (o *Olm) RebindSocket() error {
 	if pm := o.getPeerManager(); pm != nil {
 		pm.ReconcileGatewayBypassRoutes()
 	}
+
+	// The new network may not have the address family the exit node and
+	// relay endpoints were picked for. Drop the hole punch address cache now
+	// so the punch triggered below resolves again; moving the WireGuard
+	// endpoints needs DNS lookups, so it runs in the background.
+	if o.holePunchManager != nil {
+		o.holePunchManager.RefreshAddresses()
+	}
+	go o.refreshEndpointFamilies()
 
 	// Check if we're in low power mode before triggering hole punch
 	o.powerModeMu.Lock()

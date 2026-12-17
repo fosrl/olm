@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -302,7 +303,10 @@ func (pm *PeerManager) resolveEndpointIPLocked(endpoint string) (string, bool) {
 	if endpoint == "" {
 		return "", false
 	}
-	resolved, err := util.ResolveDomainUpstream(formatEndpoint(endpoint), pm.publicDNS)
+	// IPv4-first rather than by route: a bypass route is removed by resolving
+	// the same endpoint again, which must find the address it was added for
+	// even if the network changed in between.
+	resolved, err := util.ResolveDomainIPv4FirstUpstream(formatEndpoint(endpoint), pm.publicDNS)
 	if err != nil {
 		logger.Warn("Gateway: failed to resolve endpoint %q for bypass route: %v", endpoint, err)
 		return "", false
@@ -330,13 +334,23 @@ func (pm *PeerManager) resolveActiveEndpointIPLocked(peer SiteConfig) (string, b
 	return pm.resolveEndpointIPLocked(endpoint)
 }
 
+// needsBypassRoute reports whether ip needs a gateway bypass route: only
+// IPv4 addresses do, since the gateway route only captures IPv4 and bypass
+// routes are IPv4 host routes (network.AddBypassRouteForDestination). An
+// endpoint can be IPv6 when the host reaches an exit node over IPv6 (see
+// util.ResolveDomain). False for an empty ip too.
+func needsBypassRoute(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	return err == nil && addr.Unmap().Is4()
+}
+
 // excludeEndpointLocked adds a bypass route for ip if this is its first
 // reference, or just bumps the refcount if something is already excluding
 // it (gatewayExcludedIPs). No-op for an empty ip (the "no endpoint yet" /
-// "active local endpoint" case from the resolve helpers above). Must be
-// called with pm.mu held.
+// "active local endpoint" case from the resolve helpers above) and for an
+// IPv6 one (see needsBypassRoute). Must be called with pm.mu held.
 func (pm *PeerManager) excludeEndpointLocked(ip string) {
-	if ip == "" {
+	if !needsBypassRoute(ip) {
 		return
 	}
 	if pm.gatewayExcludedIPs[ip] == 0 {
@@ -351,7 +365,7 @@ func (pm *PeerManager) excludeEndpointLocked(ip string) {
 // refcount and only actually removes the bypass route once nothing
 // references ip any more. Must be called with pm.mu held.
 func (pm *PeerManager) unexcludeEndpointLocked(ip string) {
-	if ip == "" {
+	if !needsBypassRoute(ip) {
 		return
 	}
 	if pm.gatewayExcludedIPs[ip] <= 1 {
