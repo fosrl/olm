@@ -3,6 +3,7 @@ package olm
 import (
 	"time"
 
+	"github.com/fosrl/olm/dns"
 	"github.com/fosrl/olm/peers"
 )
 
@@ -21,12 +22,14 @@ type WgData struct {
 // via "olm/wg/dns/update" to change the running config without reconnecting.
 // Every field is optional/nil-able: an omitted field leaves the client's
 // current value (local config, or whatever a previous update set) unchanged,
-// while a present field always overrides it.
+// while a present field always overrides it. Each MatchDomains entry is a
+// pattern string, as older servers send, or an object that also says where
+// its queries go (see dns.MatchDomain).
 type DNSConfigUpdate struct {
-	UpstreamDNS  []string `json:"upstreamDns,omitempty"`
-	OverrideDNS  *bool    `json:"overrideDns,omitempty"`
-	TunnelDNS    *bool    `json:"tunnelDns,omitempty"`
-	MatchDomains []string `json:"matchDomains,omitempty"`
+	UpstreamDNS  []string          `json:"upstreamDns,omitempty"`
+	OverrideDNS  *bool             `json:"overrideDns,omitempty"`
+	TunnelDNS    *bool             `json:"tunnelDns,omitempty"`
+	MatchDomains []dns.MatchDomain `json:"matchDomains,omitempty"`
 }
 
 // ExitNodeConfig describes an exit node the olm client can connect to for
@@ -154,11 +157,14 @@ type TunnelConfig struct {
 	InterfaceName string
 
 	// MatchDomains lists FQDN wildcard patterns (using * and ? wildcards) that
-	// olm should check against local records / resolve via UpstreamDNS. Queries
-	// that don't match any pattern are sent directly to the host's own system
-	// DNS servers (PublicDNS) instead of being handled by the DNS proxy at all.
-	// An empty MatchDomains matches every query, preserving prior behavior.
-	MatchDomains []string
+	// olm should check against local records and resolve. Each entry can name
+	// its own DNS servers and whether to query them through the tunnel (see
+	// dns.MatchDomain); an entry that doesn't uses UpstreamDNS and TunnelDNS.
+	// Queries that don't match any pattern are sent directly to the host's own
+	// system DNS servers (PublicDNS) instead of being handled by the DNS proxy
+	// at all. An empty MatchDomains matches every query, preserving prior
+	// behavior. Use dns.MatchDomainsFromStrings to convert a list of patterns.
+	MatchDomains []dns.MatchDomain
 
 	// Advanced
 	Holepunch     bool

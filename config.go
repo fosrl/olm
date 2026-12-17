@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	olmdns "github.com/fosrl/olm/dns"
 )
 
 // OlmConfig holds all configuration options for the Olm client
@@ -31,11 +33,15 @@ type OlmConfig struct {
 	InterfaceName string   `json:"interface"`
 
 	// MatchDomains lists FQDN wildcard patterns (using * and ? wildcards, e.g.
-	// "*.proxy.internal") that olm should check against local records / resolve
-	// via UpstreamDNS. Queries for domains that don't match any pattern are sent
-	// directly to the host's own system DNS servers instead. Empty means match
-	// every domain (i.e. the feature is disabled).
-	MatchDomains []string `json:"matchDomainsDNS"`
+	// "*.proxy.internal") that olm should check against local records and
+	// resolve. Each entry is either a pattern string, resolved via UpstreamDNS
+	// and TunnelDNS, or an object that names its own DNS servers and whether
+	// to query them through the tunnel, e.g.
+	// {"domain": "*.corp.internal", "servers": ["10.0.0.53"], "tunnel": true}.
+	// Queries for domains that don't match any pattern are sent directly to the
+	// host's own system DNS servers instead. Empty means match every domain
+	// (i.e. the feature is disabled).
+	MatchDomains []olmdns.MatchDomain `json:"matchDomainsDNS"`
 
 	// Logging
 	LogLevel string `json:"logLevel"`
@@ -249,8 +255,12 @@ func loadConfigFromEnv(config *OlmConfig) {
 		config.sources["upstreamDNS"] = string(SourceEnv)
 	}
 	if val := os.Getenv("MATCH_DOMAINS_DNS"); val != "" {
-		config.MatchDomains = splitComma(val)
-		config.sources["matchDomains"] = string(SourceEnv)
+		if matchDomains, err := olmdns.ParseMatchDomains(val); err == nil {
+			config.MatchDomains = matchDomains
+			config.sources["matchDomains"] = string(SourceEnv)
+		} else {
+			fmt.Printf("Invalid MATCH_DOMAINS_DNS value: %v, keeping current value\n", err)
+		}
 	}
 	if val := os.Getenv("LOG_LEVEL"); val != "" {
 		config.LogLevel = val
@@ -362,7 +372,7 @@ func loadConfigFromCLI(config *OlmConfig, args []string) (bool, bool, error) {
 	var upstreamDNSFlag string
 	serviceFlags.StringVar(&upstreamDNSFlag, "upstream-dns", "", "Upstream DNS server(s) (comma-separated, default: 8.8.8.8:53)")
 	var matchDomainsFlag string
-	serviceFlags.StringVar(&matchDomainsFlag, "match-domains-dns", "", "FQDN wildcard patterns (comma-separated, e.g. '*.proxy.internal,*.host-0?.autoco.internal') to check against local records/upstream DNS; queries for non-matching domains are sent directly to the system's DNS servers (default: match all domains)")
+	serviceFlags.StringVar(&matchDomainsFlag, "match-domains-dns", "", "FQDN wildcard patterns (comma-separated, e.g. '*.proxy.internal,*.host-0?.autoco.internal') to check against local records/upstream DNS; queries for non-matching domains are sent directly to the system's DNS servers. To send a pattern to its own DNS servers, pass a JSON array instead, e.g. '[{\"domain\":\"*.corp.internal\",\"servers\":[\"10.0.0.53\"],\"tunnel\":true},\"*.proxy.internal\"]' (default: match all domains)")
 	serviceFlags.StringVar(&config.LogLevel, "log-level", config.LogLevel, "Log level (DEBUG, INFO, WARN, ERROR, FATAL)")
 	serviceFlags.StringVar(&config.InterfaceName, "interface", config.InterfaceName, "Name of the WireGuard interface")
 	serviceFlags.StringVar(&config.HTTPAddr, "http-addr", config.HTTPAddr, "HTTP server address (e.g., ':9452')")
@@ -400,7 +410,11 @@ func loadConfigFromCLI(config *OlmConfig, args []string) (bool, bool, error) {
 
 	// Parse match domains flag if provided
 	if matchDomainsFlag != "" {
-		config.MatchDomains = splitComma(matchDomainsFlag)
+		matchDomains, err := olmdns.ParseMatchDomains(matchDomainsFlag)
+		if err != nil {
+			return false, false, fmt.Errorf("invalid --match-domains-dns: %w", err)
+		}
+		config.MatchDomains = matchDomains
 	}
 
 	// Track which values were changed by CLI args

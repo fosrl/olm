@@ -26,7 +26,6 @@ func (o *Olm) applyDNSConfigUpdate(cfg DNSConfigUpdate) {
 		if o.dnsProxy != nil {
 			o.dnsProxy.SetUpstreamDNS(cfg.UpstreamDNS)
 		}
-		o.updateDNSBypassEndpoints(cfg.UpstreamDNS)
 	}
 
 	if len(cfg.MatchDomains) > 0 {
@@ -41,6 +40,13 @@ func (o *Olm) applyDNSConfigUpdate(cfg DNSConfigUpdate) {
 		if o.dnsProxy != nil {
 			o.dnsProxy.SetTunnelDNS(*cfg.TunnelDNS)
 		}
+	}
+
+	// The servers queried over the host's network depend on all three: the
+	// upstream servers, and the servers of match domains that don't use the
+	// tunnel.
+	if len(cfg.UpstreamDNS) > 0 || len(cfg.MatchDomains) > 0 || cfg.TunnelDNS != nil {
+		o.updateDNSBypassEndpoints(o.tunnelConfig.UpstreamDNS)
 	}
 
 	if cfg.OverrideDNS != nil && *cfg.OverrideDNS != o.tunnelConfig.OverrideDNS {
