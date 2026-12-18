@@ -180,30 +180,6 @@ func compileMatchDomains(entries []MatchDomain) []matchRoute {
 	return routes
 }
 
-// DirectMatchDomainServers lists the servers of the entries that are queried
-// over the host's network instead of the tunnel, in "host:port" form.
-// tunnelDNS is the tunnel DNS setting that entries without their own use.
-// Entries without servers are left out: they use the upstream servers.
-func DirectMatchDomainServers(entries []MatchDomain, tunnelDNS bool) []string {
-	var servers []string
-	for _, e := range entries {
-		tunnel := tunnelDNS
-		if e.Tunnel != nil {
-			tunnel = *e.Tunnel
-		}
-		if tunnel {
-			continue
-		}
-		for _, s := range e.Servers {
-			// Invalid servers are reported when the proxy loads the list.
-			if server, err := NormalizeDNSServer(s); err == nil {
-				servers = append(servers, server)
-			}
-		}
-	}
-	return servers
-}
-
 // routesUseTunnel reports whether any route sends its queries through the
 // tunnel on its own setting, whatever the proxy's tunnel DNS setting is.
 func routesUseTunnel(routes []matchRoute) bool {

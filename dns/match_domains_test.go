@@ -171,19 +171,3 @@ func TestResolveSendsMatchDomainsToTheirServers(t *testing.T) {
 		}
 	}
 }
-
-func TestDirectMatchDomainServers(t *testing.T) {
-	entries := []MatchDomain{
-		{Domain: "*.a.internal", Servers: []string{"10.0.0.1"}},
-		{Domain: "*.b.internal", Servers: []string{"10.0.0.2"}, Tunnel: boolPtr(true)},
-		{Domain: "*.c.internal", Servers: []string{"10.0.0.3", "bad"}, Tunnel: boolPtr(false)},
-		{Domain: "*.d.internal"},
-	}
-	if got, want := DirectMatchDomainServers(entries, false), []string{"10.0.0.1:53", "10.0.0.3:53"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("tunnel DNS off: got %v, want %v", got, want)
-	}
-	// With tunnel DNS on, only the entry that turns the tunnel off is direct.
-	if got, want := DirectMatchDomainServers(entries, true), []string{"10.0.0.3:53"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("tunnel DNS on: got %v, want %v", got, want)
-	}
-}

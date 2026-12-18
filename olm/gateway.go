@@ -6,7 +6,6 @@ import (
 	"net"
 
 	"github.com/fosrl/newt/logger"
-	"github.com/fosrl/olm/dns"
 	"github.com/fosrl/olm/peers"
 	"github.com/fosrl/olm/websocket"
 )
@@ -226,18 +225,12 @@ func (o *Olm) flushPendingHolepunchBypassEndpoints() {
 // updates, including SetSystemDNS pushes) and applyDNSConfigUpdate (live
 // server-pushed overrides). Safe to call before the peer manager exists (see
 // flushPendingDNSBypassEndpoints) and safe to call repeatedly with the same
-// servers (no-op). The servers of match domains that are queried over the
-// host's network rather than the tunnel (see dns.MatchDomain) are added to
-// servers here, so callers only pass the upstream servers.
+// servers (no-op).
 func (o *Olm) updateDNSBypassEndpoints(servers []string) {
 	pm := o.getPeerManager()
 
-	routeServers := dns.DirectMatchDomainServers(o.tunnelConfig.MatchDomains, o.tunnelConfig.TunnelDNS)
-	newBypassEndpoints := make(map[string]bool, len(servers)+len(routeServers))
+	newBypassEndpoints := make(map[string]bool, len(servers))
 	for _, server := range servers {
-		newBypassEndpoints[server] = true
-	}
-	for _, server := range routeServers {
 		newBypassEndpoints[server] = true
 	}
 
