@@ -25,6 +25,13 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// userAgent is sent on token requests and websocket connections.
+var userAgent = "olm"
+
+// SetUserAgent sets the User-Agent sent to the Pangolin server.
+// Call it once at startup, before any Client connects.
+func SetUserAgent(ua string) { userAgent = ua }
+
 // writeDeadline bounds how long a websocket write may block before it is
 // treated as a failure. Without this, a write to a TCP connection whose
 // underlying network interface has disappeared (e.g. laptop sleep/resume,
@@ -564,6 +571,7 @@ func (c *Client) getToken() (string, []ExitNode, string, error) {
 	// Set headers
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-CSRF-Token", "x-csrf-protection")
+	req.Header.Set("User-Agent", userAgent)
 
 	// print out the request for debugging
 	logger.Debug("websocket: Requesting token from %s with body: %s", req.URL.String(), string(jsonData))
@@ -721,7 +729,9 @@ func (c *Client) establishConnection() error {
 		logger.Debug("websocket: WebSocket TLS certificate verification disabled via SKIP_TLS_VERIFY environment variable")
 	}
 
-	conn, resp, err := dialer.Dial(u.String(), nil)
+	headers := http.Header{}
+	headers.Set("User-Agent", userAgent)
+	conn, resp, err := dialer.Dial(u.String(), headers)
 	if err != nil {
 		// Check if this is an unauthorized error (401)
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {

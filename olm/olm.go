@@ -349,6 +349,14 @@ func Init(ctx context.Context, config OlmConfig) (*Olm, error) {
 
 	config.OlmVersion = resolveOlmVersion(config)
 
+	ua := "olm"
+	if v := config.OlmVersion; v != "" {
+		ua += "/" + v
+	} else if config.Version != "" {
+		ua += "/" + config.Version
+	}
+	websocket.SetUserAgent(ua)
+
 	newOlm := &Olm{
 		logFile:                logFile,
 		olmCtx:                 ctx,
