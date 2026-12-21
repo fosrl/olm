@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,8 +33,12 @@ type PeerManagerConfig struct {
 	InterfaceName string
 	PrivateKey    wgtypes.Key
 	// For peer monitoring
-	MiddleDev  *olmDevice.MiddleDevice
-	LocalIP    string
+	MiddleDev *olmDevice.MiddleDevice
+	LocalIP   string
+	// LocalIPv6 is our IPv6 address on the site tunnel, if the server gave us
+	// one. With it, gateway mode also routes IPv6 (::/0) through the
+	// gateway site. Optional.
+	LocalIPv6  string
 	SharedBind *bind.SharedBind
 	// WSClient is optional - if nil, relay messages won't be sent
 	WSClient  *websocket.Client
@@ -64,7 +69,10 @@ type PeerManager struct {
 	// localIP is our own address on the site tunnel (as opposed to any exit
 	// node's secondary address that may also be present on the interface).
 	// Routes for site peers are pinned to it on darwin - see AddRoutesWithSource.
-	localIP    string
+	localIP string
+	// localIPv6 is our IPv6 address on the site tunnel, or "" when the
+	// tunnel is IPv4-only (see PeerManagerConfig.LocalIPv6).
+	localIPv6  string
 	privateKey wgtypes.Key
 	// allowedIPOwners tracks which peer currently "owns" each allowed IP in WireGuard
 	// key is the CIDR string, value is the siteId that has it configured in WG
@@ -157,6 +165,26 @@ const bypassRouteReconcileInterval = 30 * time.Second
 // SiteConfig.AllowedIps from scratch.
 const gatewayCIDR = "0.0.0.0/0"
 
+// gatewayCIDRv6 is gatewayCIDR's IPv6 counterpart, claimed alongside it when
+// the tunnel has an IPv6 address (see gatewayCIDRsLocked).
+const gatewayCIDRv6 = "::/0"
+
+// isGatewayCIDR reports whether cidr is one of the gateway claim keys.
+func isGatewayCIDR(cidr string) bool {
+	return cidr == gatewayCIDR || cidr == gatewayCIDRv6
+}
+
+// gatewayCIDRsLocked returns the gateway claim keys for this tunnel:
+// 0.0.0.0/0, plus ::/0 when the tunnel has an IPv6 address. Without one,
+// IPv6 traffic can't be sent through the tunnel, so it keeps using the
+// physical network as before. Must be called with pm.mu held.
+func (pm *PeerManager) gatewayCIDRsLocked() []string {
+	if pm.localIPv6 != "" {
+		return []string{gatewayCIDR, gatewayCIDRv6}
+	}
+	return []string{gatewayCIDR}
+}
+
 const (
 	// routeSwitchRTTMargin requires a candidate site's RTT to be at least this much
 	// better (as a fraction) than the current owner's before we consider it worth
@@ -201,6 +229,7 @@ func NewPeerManager(config PeerManagerConfig) *PeerManager {
 		dnsProxy:                          config.DNSProxy,
 		interfaceName:                     config.InterfaceName,
 		localIP:                           config.LocalIP,
+		localIPv6:                         config.LocalIPv6,
 		privateKey:                        config.PrivateKey,
 		allowedIPOwners:                   make(map[string]int),
 		allowedIPClaims:                   make(map[string]map[int]bool),
@@ -295,62 +324,89 @@ func (pm *PeerManager) SetPublicDNS(servers []string) {
 	}
 }
 
-// resolveEndpointIPLocked resolves a raw "host[:port]" endpoint string (as
+// resolveEndpointIPsLocked resolves a raw "host[:port]" endpoint string (as
 // stored on SiteConfig.Endpoint/RelayEndpoint, or passed directly to
-// RelayPeer/UnRelayPeer) to its bare IP address, for gateway bypass-route
-// purposes. Must be called with pm.mu held (uses pm.publicDNS).
-func (pm *PeerManager) resolveEndpointIPLocked(endpoint string) (string, bool) {
+// RelayPeer/UnRelayPeer) to the bare IP addresses that need gateway bypass
+// routes. Must be called with pm.mu held (uses pm.publicDNS).
+//
+// The first is the endpoint's IPv4 address (or its only address), picked
+// IPv4-first rather than by route: a bypass route is removed by resolving
+// the same endpoint again, which must find the address it was added for even
+// if the network changed in between. When the gateway also captures IPv6
+// (see gatewayCIDRsLocked), a host name's IPv6 addresses follow, since the
+// host may reach the endpoint over either family.
+func (pm *PeerManager) resolveEndpointIPsLocked(endpoint string) []string {
 	if endpoint == "" {
-		return "", false
+		return nil
 	}
-	// IPv4-first rather than by route: a bypass route is removed by resolving
-	// the same endpoint again, which must find the address it was added for
-	// even if the network changed in between.
-	resolved, err := util.ResolveDomainIPv4FirstUpstream(formatEndpoint(endpoint), pm.publicDNS)
+	target := formatEndpoint(endpoint)
+	resolved, err := util.ResolveDomainIPv4FirstUpstream(target, pm.publicDNS)
 	if err != nil {
 		logger.Warn("Gateway: failed to resolve endpoint %q for bypass route: %v", endpoint, err)
-		return "", false
+		return nil
 	}
-	host, _, err := net.SplitHostPort(resolved)
+	ips := []string{endpointHost(resolved)}
+
+	if pm.localIPv6 == "" {
+		return ips
+	}
+	all, err := util.ResolveDomainAllUpstream(target, pm.publicDNS)
 	if err != nil {
-		host = resolved
+		return ips
 	}
-	return host, true
+	for _, candidate := range all {
+		host := endpointHost(candidate)
+		if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().Is6() && !slices.Contains(ips, host) {
+			ips = append(ips, host)
+		}
+	}
+	return ips
 }
 
-// resolveActiveEndpointIPLocked resolves the endpoint peer is currently using
-// (per its own Endpoint/RelayEndpoint fields and the peer monitor's relayed
-// flag) to a bare IP, for gateway bypass-route purposes. Returns ("", false)
-// for an active local endpoint - on-link traffic never traverses the OS
-// default route, so it needs no bypass route. Must be called with pm.mu held.
-func (pm *PeerManager) resolveActiveEndpointIPLocked(peer SiteConfig) (string, bool) {
+// endpointHost strips the port, if any, from an "ip:port" string.
+func endpointHost(hostport string) string {
+	if host, _, err := net.SplitHostPort(hostport); err == nil {
+		return host
+	}
+	return hostport
+}
+
+// resolveActiveEndpointIPsLocked resolves the endpoint peer is currently
+// using (per its own Endpoint/RelayEndpoint fields and the peer monitor's
+// relayed flag) to the addresses needing bypass routes (see
+// resolveEndpointIPsLocked). Returns nothing for an active local endpoint -
+// on-link traffic never traverses the OS default route, so it needs no bypass
+// route. Must be called with pm.mu held.
+func (pm *PeerManager) resolveActiveEndpointIPsLocked(peer SiteConfig) []string {
 	if peer.ActiveLocalEndpoint != "" {
-		return "", false
+		return nil
 	}
 	endpoint := peer.Endpoint
 	if pm.peerMonitor != nil && pm.peerMonitor.IsPeerRelayed(peer.SiteId) && peer.RelayEndpoint != "" {
 		endpoint = peer.RelayEndpoint
 	}
-	return pm.resolveEndpointIPLocked(endpoint)
+	return pm.resolveEndpointIPsLocked(endpoint)
 }
 
-// needsBypassRoute reports whether ip needs a gateway bypass route: only
-// IPv4 addresses do, since the gateway route only captures IPv4 and bypass
-// routes are IPv4 host routes (network.AddBypassRouteForDestination). An
-// endpoint can be IPv6 when the host reaches an exit node over IPv6 (see
-// util.ResolveDomain). False for an empty ip too.
-func needsBypassRoute(ip string) bool {
+// needsBypassRoute reports whether ip needs a gateway bypass route: IPv4
+// addresses always do, IPv6 ones only when the gateway also captures IPv6
+// (ipv6Gateway, see gatewayCIDRsLocked). An endpoint can be IPv6 when the
+// host reaches an exit node over IPv6 (see util.ResolveDomain). False for an
+// empty ip too.
+func needsBypassRoute(ip string, ipv6Gateway bool) bool {
 	addr, err := netip.ParseAddr(ip)
-	return err == nil && addr.Unmap().Is4()
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().Is4() || ipv6Gateway
 }
 
 // excludeEndpointLocked adds a bypass route for ip if this is its first
 // reference, or just bumps the refcount if something is already excluding
-// it (gatewayExcludedIPs). No-op for an empty ip (the "no endpoint yet" /
-// "active local endpoint" case from the resolve helpers above) and for an
-// IPv6 one (see needsBypassRoute). Must be called with pm.mu held.
+// it (gatewayExcludedIPs). No-op for an empty ip and for one the gateway
+// doesn't capture (see needsBypassRoute). Must be called with pm.mu held.
 func (pm *PeerManager) excludeEndpointLocked(ip string) {
-	if !needsBypassRoute(ip) {
+	if !needsBypassRoute(ip, pm.localIPv6 != "") {
 		return
 	}
 	if pm.gatewayExcludedIPs[ip] == 0 {
@@ -365,7 +421,7 @@ func (pm *PeerManager) excludeEndpointLocked(ip string) {
 // refcount and only actually removes the bypass route once nothing
 // references ip any more. Must be called with pm.mu held.
 func (pm *PeerManager) unexcludeEndpointLocked(ip string) {
-	if !needsBypassRoute(ip) {
+	if !needsBypassRoute(ip, pm.localIPv6 != "") {
 		return
 	}
 	if pm.gatewayExcludedIPs[ip] <= 1 {
@@ -378,6 +434,30 @@ func (pm *PeerManager) unexcludeEndpointLocked(ip string) {
 	pm.gatewayExcludedIPs[ip]--
 }
 
+// excludeEndpointsLocked calls excludeEndpointLocked for each of ips.
+func (pm *PeerManager) excludeEndpointsLocked(ips []string) {
+	for _, ip := range ips {
+		pm.excludeEndpointLocked(ip)
+	}
+}
+
+// unexcludeEndpointsLocked calls unexcludeEndpointLocked for each of ips.
+func (pm *PeerManager) unexcludeEndpointsLocked(ips []string) {
+	for _, ip := range ips {
+		pm.unexcludeEndpointLocked(ip)
+	}
+}
+
+// moveExcludedEndpointsLocked moves bypass routes from oldIPs to newIPs as a
+// peer switches endpoints. The new ones are excluded before the old ones are
+// unexcluded, so there's never a window with no bypass route for whichever
+// endpoint is actually in use; an address in both keeps its route, and its
+// refcount ends where it started. Must be called with pm.mu held.
+func (pm *PeerManager) moveExcludedEndpointsLocked(oldIPs, newIPs []string) {
+	pm.excludeEndpointsLocked(newIPs)
+	pm.unexcludeEndpointsLocked(oldIPs)
+}
+
 // activateGatewayLocked performs the one-time setup for gateway mode:
 // resolving and excluding every currently-tracked peer's active endpoint and
 // every extra bypass endpoint (see gatewayExtraEndpoints), so none of them
@@ -387,19 +467,23 @@ func (pm *PeerManager) unexcludeEndpointLocked(ip string) {
 // (guarded by pm.gatewayActive in the caller).
 func (pm *PeerManager) activateGatewayLocked() error {
 	for _, peer := range pm.peers {
-		if ip, ok := pm.resolveActiveEndpointIPLocked(peer); ok {
-			pm.excludeEndpointLocked(ip)
-		}
+		pm.excludeEndpointsLocked(pm.resolveActiveEndpointIPsLocked(peer))
 	}
 
 	for hostport := range pm.gatewayExtraEndpoints {
-		if ip, ok := pm.resolveEndpointIPLocked(hostport); ok {
-			pm.excludeEndpointLocked(ip)
-		}
+		pm.excludeEndpointsLocked(pm.resolveEndpointIPsLocked(hostport))
 	}
 
 	if err := network.AddGatewayDefaultRoute(pm.interfaceName, pm.localIP); err != nil {
 		return fmt.Errorf("failed to install gateway route: %v", err)
+	}
+	if pm.localIPv6 != "" {
+		// IPv4 already goes through the gateway, so a failure here is
+		// logged rather than undoing gateway mode: IPv6 then keeps using
+		// the physical network.
+		if err := network.AddGatewayDefaultRouteIPv6(pm.interfaceName, pm.localIPv6); err != nil {
+			logger.Error("Gateway: failed to install IPv6 gateway route: %v", err)
+		}
 	}
 
 	pm.startBypassRouteWatcherLocked()
@@ -488,6 +572,11 @@ func (pm *PeerManager) deactivateGatewayLocked() {
 	if err := network.RemoveGatewayDefaultRoute(pm.interfaceName); err != nil {
 		logger.Error("Gateway: failed to remove gateway route: %v", err)
 	}
+	if pm.localIPv6 != "" {
+		if err := network.RemoveGatewayDefaultRouteIPv6(pm.interfaceName); err != nil {
+			logger.Error("Gateway: failed to remove IPv6 gateway route: %v", err)
+		}
+	}
 
 	for ip := range pm.gatewayExcludedIPs {
 		if err := network.RemoveBypassRouteForDestination(ip); err != nil {
@@ -497,47 +586,61 @@ func (pm *PeerManager) deactivateGatewayLocked() {
 	pm.gatewayExcludedIPs = make(map[string]int)
 }
 
-// claimGatewayClaimLocked registers siteId's claim to the gateway CIDR via
-// the same generic ownership machinery used for shared remote subnets
-// (claimAllowedIP), then pushes an incremental WireGuard AllowedIPs update if
-// this claim made siteId the owner. Deliberately bypasses
-// addAllowedIp/SiteConfig.AllowedIps - see gatewayCIDR's doc comment. Must be
-// called with pm.mu held.
+// claimGatewayClaimLocked registers siteId's claim to the gateway CIDRs
+// (see gatewayCIDRsLocked) via the same generic ownership machinery used for
+// shared remote subnets (claimAllowedIP), then pushes an incremental
+// WireGuard AllowedIPs update for each one this claim made siteId the owner
+// of. Deliberately bypasses addAllowedIp/SiteConfig.AllowedIps - see
+// gatewayCIDR's doc comment. Must be called with pm.mu held.
 func (pm *PeerManager) claimGatewayClaimLocked(siteId int) {
-	pm.claimAllowedIP(siteId, gatewayCIDR)
-	if pm.allowedIPOwners[gatewayCIDR] != siteId {
-		return
-	}
-	peer, exists := pm.peers[siteId]
-	if !exists {
-		return
-	}
-	if err := AddAllowedIP(pm.device, peer.PublicKey, gatewayCIDR); err != nil {
-		logger.Error("Gateway: failed to claim %s for site %d: %v", gatewayCIDR, siteId, err)
+	for _, cidr := range pm.gatewayCIDRsLocked() {
+		pm.claimAllowedIP(siteId, cidr)
+		if pm.allowedIPOwners[cidr] != siteId {
+			continue
+		}
+		peer, exists := pm.peers[siteId]
+		if !exists {
+			continue
+		}
+		if err := AddAllowedIP(pm.device, peer.PublicKey, cidr); err != nil {
+			logger.Error("Gateway: failed to claim %s for site %d: %v", cidr, siteId, err)
+		}
 	}
 }
 
-// releaseGatewayClaimLocked reverses claimGatewayClaimLocked. If siteId was
-// the owner, promotes another candidate the same way releaseAllowedIP/
-// transferOwnership already do for shared remote subnets. Must be called
-// with pm.mu held.
+// releaseGatewayClaimLocked reverses claimGatewayClaimLocked. For each
+// gateway CIDR siteId owned, promotes another candidate the same way
+// releaseAllowedIP/transferOwnership already do for shared remote subnets.
+// Must be called with pm.mu held.
 func (pm *PeerManager) releaseGatewayClaimLocked(siteId int) {
-	wasOwner := pm.allowedIPOwners[gatewayCIDR] == siteId
-	newOwner, promoted := pm.releaseAllowedIP(siteId, gatewayCIDR)
+	type promotion struct {
+		cidr     string
+		newOwner int
+	}
+	var promotions []promotion
+	wasOwner := false
+	for _, cidr := range pm.gatewayCIDRsLocked() {
+		if pm.allowedIPOwners[cidr] == siteId {
+			wasOwner = true
+		}
+		if newOwner, promoted := pm.releaseAllowedIP(siteId, cidr); promoted && newOwner >= 0 {
+			promotions = append(promotions, promotion{cidr, newOwner})
+		}
+	}
 
 	if wasOwner {
 		if peer, exists := pm.peers[siteId]; exists {
 			remaining := pm.getWireGuardAllowedIPs(siteId)
 			if err := RemoveAllowedIP(pm.device, peer.PublicKey, remaining); err != nil {
-				logger.Error("Gateway: failed to release %s from site %d: %v", gatewayCIDR, siteId, err)
+				logger.Error("Gateway: failed to release the gateway routes from site %d: %v", siteId, err)
 			}
 		}
 	}
 
-	if promoted && newOwner >= 0 {
-		if peer, exists := pm.peers[newOwner]; exists {
-			if err := AddAllowedIP(pm.device, peer.PublicKey, gatewayCIDR); err != nil {
-				logger.Error("Gateway: failed to promote site %d to owner of %s: %v", newOwner, gatewayCIDR, err)
+	for _, p := range promotions {
+		if peer, exists := pm.peers[p.newOwner]; exists {
+			if err := AddAllowedIP(pm.device, peer.PublicKey, p.cidr); err != nil {
+				logger.Error("Gateway: failed to promote site %d to owner of %s: %v", p.newOwner, p.cidr, err)
 			}
 		}
 	}
@@ -761,9 +864,7 @@ func (pm *PeerManager) AddGatewayBypassEndpoint(hostport string) {
 	pm.gatewayExtraEndpoints[hostport] = true
 
 	if pm.gatewayActive {
-		if ip, ok := pm.resolveEndpointIPLocked(hostport); ok {
-			pm.excludeEndpointLocked(ip)
-		}
+		pm.excludeEndpointsLocked(pm.resolveEndpointIPsLocked(hostport))
 	}
 }
 
@@ -779,9 +880,7 @@ func (pm *PeerManager) RemoveGatewayBypassEndpoint(hostport string) {
 	delete(pm.gatewayExtraEndpoints, hostport)
 
 	if pm.gatewayActive {
-		if ip, ok := pm.resolveEndpointIPLocked(hostport); ok {
-			pm.unexcludeEndpointLocked(ip)
-		}
+		pm.unexcludeEndpointsLocked(pm.resolveEndpointIPsLocked(hostport))
 	}
 }
 
@@ -879,7 +978,7 @@ func (pm *PeerManager) exitNodeOrGatewayActiveLocked() bool {
 // so the correct set is immediately ready the moment suppression lifts. Must
 // be called with pm.mu held.
 func (pm *PeerManager) shouldPushAllowedIPLocked(cidr string) bool {
-	return cidr == gatewayCIDR || !pm.resourceRoutesSuppressed
+	return isGatewayCIDR(cidr) || !pm.resourceRoutesSuppressed
 }
 
 // suppressResourceRoutesLocked removes routes and alias DNS records for every
@@ -1046,9 +1145,11 @@ func (pm *PeerManager) AddPeer(siteConfig SiteConfig) error {
 	// re-add (e.g. server-directed peer churn while gateway mode is active),
 	// or the site would silently lose its claim.
 	if pm.gatewaySiteIds[siteConfig.SiteId] {
-		pm.claimAllowedIP(siteConfig.SiteId, gatewayCIDR)
-		if pm.allowedIPOwners[gatewayCIDR] == siteConfig.SiteId {
-			ownedIPs = append(ownedIPs, gatewayCIDR)
+		for _, cidr := range pm.gatewayCIDRsLocked() {
+			pm.claimAllowedIP(siteConfig.SiteId, cidr)
+			if pm.allowedIPOwners[cidr] == siteConfig.SiteId {
+				ownedIPs = append(ownedIPs, cidr)
+			}
 		}
 	}
 
@@ -1084,9 +1185,7 @@ func (pm *PeerManager) AddPeer(siteConfig SiteConfig) error {
 	// protected from the default-route-equivalent, so a newly/JIT-connected
 	// site is covered too.
 	if pm.gatewayActive {
-		if ip, ok := pm.resolveActiveEndpointIPLocked(siteConfig); ok {
-			pm.excludeEndpointLocked(ip)
-		}
+		pm.excludeEndpointsLocked(pm.resolveActiveEndpointIPsLocked(siteConfig))
 	}
 
 	pm.APIServer.AddPeerStatus(siteConfig.SiteId, siteConfig.Name, false, 0, siteConfig.Endpoint, false, false)
@@ -1232,9 +1331,7 @@ func (pm *PeerManager) RemovePeer(siteId int) error {
 	// ClearGateway call reconciles it, and releaseGatewayClaimLocked already
 	// no-ops safely for a site with no remaining claim or peer.
 	if pm.gatewayActive {
-		if ip, ok := pm.resolveActiveEndpointIPLocked(peer); ok {
-			pm.unexcludeEndpointLocked(ip)
-		}
+		pm.unexcludeEndpointsLocked(pm.resolveActiveEndpointIPsLocked(peer))
 	}
 
 	delete(pm.peers, siteId)
@@ -1256,10 +1353,9 @@ func (pm *PeerManager) UpdatePeer(siteConfig SiteConfig) error {
 
 	// Snapshot the old active endpoint now, before anything changes, for the
 	// gateway bypass-route churn at the end of this function.
-	var oldEndpointIP string
-	var haveOldEndpointIP bool
+	var oldEndpointIPs []string
 	if pm.gatewayActive {
-		oldEndpointIP, haveOldEndpointIP = pm.resolveActiveEndpointIPLocked(oldPeer)
+		oldEndpointIPs = pm.resolveActiveEndpointIPsLocked(oldPeer)
 	}
 
 	// Update aliases
@@ -1416,13 +1512,7 @@ func (pm *PeerManager) UpdatePeer(siteConfig SiteConfig) error {
 	pm.peerMonitor.UpdatePeerEndpoint(siteConfig.SiteId, monitorPeer)                           // +1 for monitor port
 
 	if pm.gatewayActive {
-		newIP, haveNewIP := pm.resolveActiveEndpointIPLocked(siteConfig)
-		if haveNewIP {
-			pm.excludeEndpointLocked(newIP)
-		}
-		if haveOldEndpointIP && oldEndpointIP != newIP {
-			pm.unexcludeEndpointLocked(oldEndpointIP)
-		}
+		pm.moveExcludedEndpointsLocked(oldEndpointIPs, pm.resolveActiveEndpointIPsLocked(siteConfig))
 	}
 
 	pm.peers[siteConfig.SiteId] = siteConfig
@@ -1798,15 +1888,7 @@ func (pm *PeerManager) RelayPeer(siteId int, relayEndpoint string, relayPort uin
 		// Exclude the endpoint we're switching to before unexcluding the one
 		// we're switching from, so there's never a window with no bypass
 		// route for whichever endpoint is actually in use.
-		oldIP, haveOld := pm.resolveActiveEndpointIPLocked(peer)
-		if newIP, ok := pm.resolveEndpointIPLocked(relayEndpoint); ok {
-			pm.excludeEndpointLocked(newIP)
-			if haveOld && oldIP != newIP {
-				pm.unexcludeEndpointLocked(oldIP)
-			}
-		} else if haveOld {
-			pm.unexcludeEndpointLocked(oldIP)
-		}
+		pm.moveExcludedEndpointsLocked(pm.resolveActiveEndpointIPsLocked(peer), pm.resolveEndpointIPsLocked(relayEndpoint))
 	}
 	if exists {
 		// Store the relay endpoint
@@ -2032,15 +2114,7 @@ func (pm *PeerManager) UnRelayPeer(siteId int, endpoint string) error {
 	}
 	if exists && pm.gatewayActive {
 		// Same add-new-before-remove-old ordering as RelayPeer.
-		oldIP, haveOld := pm.resolveActiveEndpointIPLocked(peer)
-		if newIP, ok := pm.resolveEndpointIPLocked(endpoint); ok {
-			pm.excludeEndpointLocked(newIP)
-			if haveOld && oldIP != newIP {
-				pm.unexcludeEndpointLocked(oldIP)
-			}
-		} else if haveOld {
-			pm.unexcludeEndpointLocked(oldIP)
-		}
+		pm.moveExcludedEndpointsLocked(pm.resolveActiveEndpointIPsLocked(peer), pm.resolveEndpointIPsLocked(endpoint))
 	}
 	if exists {
 		// Store the relay endpoint
