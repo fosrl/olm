@@ -7,8 +7,8 @@ network extension). Regenerate after updating gitleaks:
 
     python3 gen_secret_rules.py path/to/gitleaks/config/gitleaks.toml v8.30.1
 
-Rules scoped to file paths, rules without a regex, and SKIPPED_RULES are left
-out. Allowlists that only match on paths or commits are dropped, since a
+Rules scoped to file paths (except PATH_RULES_TO_KEEP), rules without a regex,
+and SKIPPED_RULES are left out. Allowlists that only match on paths or commits are dropped, since a
 request has neither.
 """
 
@@ -19,6 +19,14 @@ import tomllib
 # generic-api-key matches any "key = value" with enough entropy. In prompts
 # full of source code it blocks far too much to be useful by default.
 SKIPPED_RULES = {"generic-api-key"}
+
+# Rules gitleaks scopes to file paths whose regex is specific enough to run on
+# any text. The other path rules are left out.
+PATH_RULES_TO_KEEP = {
+    "freemius-secret-key",
+    "kubernetes-secret-yaml",
+    "nuget-config-password",
+}
 
 
 def go_string(s: str) -> str:
@@ -79,7 +87,9 @@ def main() -> None:
     lines += ["}", "", "var secretRuleDefs = []secretRuleDef{"]
 
     for r in cfg["rules"]:
-        if r["id"] in SKIPPED_RULES or "regex" not in r or "path" in r:
+        if r["id"] in SKIPPED_RULES or "regex" not in r:
+            continue
+        if "path" in r and r["id"] not in PATH_RULES_TO_KEEP:
             continue
         fields = [f"ID: {go_string(r['id'])}", f"Regex: {go_string(r['regex'])}"]
         if r.get("secretGroup"):

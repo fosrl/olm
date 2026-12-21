@@ -210,6 +210,22 @@ func TestSecretsDetection(t *testing.T) {
 	}
 }
 
+func TestKubernetesSecretRedactsEveryEntry(t *testing.T) {
+	g, _ := compileGuardrails(&Guardrails{Secrets: &SecretsConfig{Action: GuardrailRedact}})
+	const entries = "  username: YWRtaW51c2Vy\n  password: c3VwZXJzZWNyZXRwYXNz\n  pin: MTIz"
+	const redacted = "  [SECRET:kubernetes-secret-yaml]"
+	for text, want := range map[string]string{
+		"kind: Secret\ndata:\n" + entries:                      "kind: Secret\ndata:\n" + redacted,
+		"data:\n" + entries + "\nkind: Secret\n":               "data:\n" + redacted + "\nkind: Secret\n",
+		"kind: Secret\ndata:\n" + entries + "\ntype: Opaque\n": "kind: Secret\ndata:\n" + redacted + "\ntype: Opaque\n",
+	} {
+		var v Verdict
+		if out, _ := g.inspect(text, &v, true); out != want {
+			t.Errorf("got %q, want %q", out, want)
+		}
+	}
+}
+
 func TestSecretsRedactAndBlock(t *testing.T) {
 	g, _ := compileGuardrails(&Guardrails{Secrets: &SecretsConfig{Action: GuardrailRedact}})
 	var v Verdict

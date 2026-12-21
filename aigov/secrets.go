@@ -182,10 +182,45 @@ func detectSecrets(s string) []secretFinding {
 			if allowedBy(globalAllowlists(), secret, match, line) || allowedBy(r.allowlists, secret, match, line) {
 				continue
 			}
+			if r.def.ID == kubernetesSecretRule {
+				end = endOfYAMLBlock(s, start, end)
+			}
 			out = append(out, secretFinding{ruleID: r.def.ID, start: start, end: end})
 		}
 	}
 	return out
+}
+
+// kubernetesSecretRule reports only the first entry of a Secret's data, which
+// is enough to flag a file but would leave the other entries unredacted.
+const kubernetesSecretRule = "kubernetes-secret-yaml"
+
+// endOfYAMLBlock extends an entry that ends at end over the lines after it
+// that are indented at least as much: its siblings and their values.
+func endOfYAMLBlock(s string, start, end int) int {
+	indent := indentOf(s[strings.LastIndexByte(s[:start], '\n')+1:])
+	if indent == 0 {
+		return end
+	}
+	for {
+		nl := strings.IndexByte(s[end:], '\n')
+		if nl < 0 {
+			return len(s)
+		}
+		next := s[end+nl+1:]
+		if indentOf(next) < indent {
+			return end
+		}
+		lineLen := strings.IndexByte(next, '\n')
+		if lineLen < 0 {
+			lineLen = len(next)
+		}
+		end += nl + 1 + lineLen
+	}
+}
+
+func indentOf(line string) int {
+	return len(line) - len(strings.TrimLeft(line, " \t"))
 }
 
 // secretSpan picks the secret out of a match the way gitleaks does: the
