@@ -8,11 +8,15 @@ import (
 )
 
 type WgData struct {
-	Sites         []peers.SiteConfig `json:"sites"`
-	TunnelIP      string             `json:"tunnelIP"`
-	UtilitySubnet string             `json:"utilitySubnet"` // this is for things like the DNS server, and alias addresses
-	ExitNode      *ExitNodeConfig    `json:"exitNode,omitempty"`
-	DNSConfig     *DNSConfigUpdate   `json:"dnsConfig,omitempty"`
+	Sites    []peers.SiteConfig `json:"sites"`
+	TunnelIP string             `json:"tunnelIP"`
+	// TunnelIPv6 is our IPv6 address (with prefix) on the site tunnel, sent
+	// by servers that support IPv6 over the tunnel. Optional: without it
+	// the tunnel is IPv4-only.
+	TunnelIPv6    string           `json:"tunnelIPv6,omitempty"`
+	UtilitySubnet string           `json:"utilitySubnet"` // this is for things like the DNS server, and alias addresses
+	ExitNode      *ExitNodeConfig  `json:"exitNode,omitempty"`
+	DNSConfig     *DNSConfigUpdate `json:"dnsConfig,omitempty"`
 }
 
 // DNSConfigUpdate describes a server-driven override of the olm client's DNS

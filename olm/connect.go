@@ -207,6 +207,20 @@ func (o *Olm) handleConnect(msg websocket.WSMessage) {
 		logger.Error("Failed to o.tunnelConfigure interface: %v", err)
 	}
 
+	// IPv6 over the tunnel: resources with IPv6 destinations, and IPv6 in
+	// gateway mode, need an IPv6 source address. If it can't be added (IPv6
+	// turned off on the host, say), the tunnel carries IPv4 only.
+	interfaceIPv6 := ""
+	if wgData.TunnelIPv6 != "" {
+		if prefix, perr := netip.ParsePrefix(wgData.TunnelIPv6); perr != nil || !prefix.Addr().Is6() {
+			logger.Warn("Ignoring invalid tunnel IPv6 address %q", wgData.TunnelIPv6)
+		} else if err := network.AddSecondaryAddress(o.tunnelConfig.InterfaceName, prefix.String()); err != nil {
+			logger.Warn("Failed to add tunnel IPv6 address %s, IPv6 resources will not be reachable: %v", prefix, err)
+		} else {
+			interfaceIPv6 = prefix.Addr().String()
+		}
+	}
+
 	if o.tunnelConfig.SubnetRouter {
 		if err := subnetrouter.Enable(o.tunnelConfig.InterfaceName, o.primaryTunnelIP); err != nil {
 			logger.Error("Failed to enable subnet router: %v", err)
@@ -238,6 +252,7 @@ func (o *Olm) handleConnect(msg websocket.WSMessage) {
 		PrivateKey:                        o.privateKey,
 		MiddleDev:                         o.middleDev,
 		LocalIP:                           interfaceIP,
+		LocalIPv6:                         interfaceIPv6,
 		SharedBind:                        o.sharedBind,
 		WSClient:                          o.websocket,
 		APIServer:                         o.apiServer,
