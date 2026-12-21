@@ -104,10 +104,11 @@ type OlmConfig struct {
 	OnOlmError   func(code string, message string)    // Called when registration fails
 	OnExit       func()                               // Called when exit is requested via API
 	// OnRestart is called when the server asks the client to restart its
-	// connection (olm/restart). Hosts that hand olm a TUN file descriptor
-	// must set it and restart the tunnel themselves, since olm cannot get a
-	// new descriptor. When unset, olm restarts in-process if it owns its TUN
-	// device and ignores the request otherwise.
+	// connection (olm/restart), and by SwitchOrg. Hosts that hand olm a TUN
+	// file descriptor must set it and restart the tunnel themselves, starting
+	// from RestartTunnelConfig, since olm cannot get a new descriptor. When
+	// unset, olm restarts in-process if it owns its TUN device and ignores the
+	// request (or refuses the org switch) otherwise.
 	OnRestart func()
 
 	// DNS watchdog (optional). When WatchdogSubcommand is non-empty, the

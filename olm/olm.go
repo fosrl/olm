@@ -1218,6 +1218,35 @@ func (o *Olm) GetStatus() api.StatusResponse {
 
 func (o *Olm) SwitchOrg(orgID string) error {
 	logger.Info("Processing org switch request to orgId: %s", orgID)
+
+	// When the host app owns the TUN device (Apple, Android), StopTunnel
+	// closes the descriptor olm was given, so starting again from startConfig
+	// would reuse a stale number and the tunnel would never come up in the
+	// new org. Restart through the host instead, the same way as olm/restart:
+	// it supplies a fresh descriptor and starts from RestartTunnelConfig,
+	// which reads the org ID set here.
+	if o.startConfig.FileDescriptorTun != 0 {
+		if o.olmConfig.OnRestart == nil {
+			return fmt.Errorf("switching organizations while connected is not supported by this app: disconnect and connect again")
+		}
+		o.startConfig.OrgID = orgID
+		o.tunnelConfig.OrgID = orgID
+		o.apiServer.SetOrgID(orgID)
+		if !o.tunnelRunning {
+			return nil
+		}
+		// Cleared once the tunnel registers again (or is terminated).
+		o.apiServer.SetRestarting(true)
+		go o.olmConfig.OnRestart()
+		return nil
+	}
+
+	// Report the switch as a restart so UIs polling /status show the tunnel
+	// registering again instead of counting it as a lost connection.
+	if o.tunnelRunning {
+		o.apiServer.SetRestarting(true)
+	}
+
 	// stop the tunnel
 	if err := o.StopTunnel(); err != nil {
 		return fmt.Errorf("failed to stop existing tunnel: %w", err)
