@@ -61,6 +61,8 @@ type Manager struct {
 	// browsersFor is the CA last added to browser policies, so that happens
 	// once per CA per process.
 	browsersFor *CA
+	// nodeFor is the CA NODE_EXTRA_CA_CERTS was last pointed at.
+	nodeFor *CA
 }
 
 // NewManager returns a Manager that keeps its CA in dir. An empty dir disables
@@ -117,6 +119,7 @@ func (m *Manager) prepareLocked() (*CA, error) {
 
 	if trustedBySystem(m.ca) {
 		m.syncBrowsersLocked()
+		m.syncNodeTrustLocked()
 		return m.ca, nil
 	}
 	if m.hostInstallsTrust {
@@ -144,6 +147,7 @@ func (m *Manager) prepareLocked() (*CA, error) {
 	}
 	logger.Info("Block page CA is trusted")
 	m.syncBrowsersLocked()
+	m.syncNodeTrustLocked()
 	return m.ca, nil
 }
 
@@ -225,7 +229,7 @@ func (m *Manager) CertPEM() []byte {
 // and browser policies, and deletes the CA kept in dir. Call it when olm is
 // uninstalled.
 func Uninstall(dir string) error {
-	errs := []error{removeTrust(), removeBrowserTrust()}
+	errs := []error{removeTrust(), removeBrowserTrust(), removeNodeTrust()}
 	if dir != "" {
 		errs = append(errs, removeCAFiles(dir))
 	}
