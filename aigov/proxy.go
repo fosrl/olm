@@ -387,6 +387,7 @@ func (h *Handler) rewrite(pr *httputil.ProxyRequest) {
 		// the tunnel; the user's own key must not reach it.
 		pr.Out.Header.Del("Authorization")
 		pr.Out.Header.Del("X-Api-Key")
+		pr.Out.Header.Del("X-Goog-Api-Key")
 		return
 	}
 	pr.Out.URL.Scheme = "https"

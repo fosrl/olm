@@ -114,7 +114,9 @@ type Upstream struct {
 	Routes []Route `json:"routes"`
 }
 
-// Route maps a provider endpoint to the gateway's equivalent.
+// Route maps a provider endpoint to the gateway's equivalent. Path may have one
+// "*", which matches part of a single path segment (Gemini has the model name
+// in the path). A "*" in GatewayPath stands for what it matched.
 type Route struct {
 	Host        string `json:"host"`
 	Path        string `json:"path"`
@@ -278,7 +280,7 @@ func (e *Engine) HostCount() int {
 	if e == nil {
 		return 0
 	}
-	return len(e.hosts.exact) + len(e.hosts.suffixes)
+	return len(e.hosts.exact) + len(e.hosts.suffixes) + len(e.hosts.globs)
 }
 
 // RequestInfo is what an app is identified by.
@@ -339,22 +341,73 @@ func (a *compiledApp) upstreamFor(host, path, rawQuery string) *url.URL {
 		return nil
 	}
 	for _, r := range a.upstream.routes {
-		if !strings.EqualFold(r.Host, host) || r.Path != path {
+		if !strings.EqualFold(r.Host, host) {
+			continue
+		}
+		gatewayPath, ok := r.gatewayPathFor(path)
+		if !ok {
 			continue
 		}
 		u := *a.upstream.base
-		u.Path = strings.TrimSuffix(u.Path, "/") + r.GatewayPath
+		u.Path = strings.TrimSuffix(u.Path, "/") + gatewayPath
 		u.RawPath = ""
-		u.RawQuery = rawQuery
+		u.RawQuery = withoutKeyParam(rawQuery)
 		return &u
 	}
 	return nil
 }
 
-// hostSet matches exact names and "*.example.com" patterns.
+// gatewayPathFor returns the gateway path for a request path, and whether the
+// route matches it.
+func (r Route) gatewayPathFor(path string) (string, bool) {
+	prefix, suffix, wildcard := strings.Cut(r.Path, "*")
+	if !wildcard {
+		return r.GatewayPath, r.Path == path
+	}
+	rest, ok := strings.CutPrefix(path, prefix)
+	if !ok {
+		return "", false
+	}
+	match, ok := strings.CutSuffix(rest, suffix)
+	if !ok || match == "" || strings.Contains(match, "/") {
+		return "", false
+	}
+	return strings.Replace(r.GatewayPath, "*", match, 1), true
+}
+
+// withoutKeyParam drops the "key" query parameter, where Google's APIs accept
+// the user's API key. The rest of the query is left exactly as it was.
+func withoutKeyParam(rawQuery string) string {
+	if !strings.Contains(rawQuery, "key=") {
+		return rawQuery
+	}
+	kept := make([]string, 0, 4)
+	for _, param := range strings.Split(rawQuery, "&") {
+		if !strings.HasPrefix(param, "key=") {
+			kept = append(kept, param)
+		}
+	}
+	return strings.Join(kept, "&")
+}
+
+// hostSet matches exact names, "*.example.com" patterns (any subdomain, at any
+// depth) and patterns with one "*" elsewhere, which stands for part of a single
+// label: "bedrock-runtime.*.amazonaws.com", "*-aiplatform.googleapis.com".
 type hostSet struct {
 	exact    map[string]struct{}
 	suffixes []string // ".example.com"
+	globs    []hostGlob
+}
+
+// hostGlob is the text around a pattern's "*".
+type hostGlob struct{ prefix, suffix string }
+
+func (g hostGlob) matches(host string) bool {
+	if len(host) <= len(g.prefix)+len(g.suffix) ||
+		!strings.HasPrefix(host, g.prefix) || !strings.HasSuffix(host, g.suffix) {
+		return false
+	}
+	return !strings.Contains(host[len(g.prefix):len(host)-len(g.suffix)], ".")
 }
 
 func (s *hostSet) add(pattern string) {
@@ -370,6 +423,16 @@ func (s *hostSet) add(pattern string) {
 			}
 		}
 		s.suffixes = append(s.suffixes, suffix)
+		return
+	}
+	if prefix, suffix, ok := strings.Cut(p, "*"); ok {
+		glob := hostGlob{prefix: prefix, suffix: suffix}
+		for _, existing := range s.globs {
+			if existing == glob {
+				return
+			}
+		}
+		s.globs = append(s.globs, glob)
 		return
 	}
 	if s.exact == nil {
@@ -388,6 +451,11 @@ func (s *hostSet) contains(host string) bool {
 	}
 	for _, suffix := range s.suffixes {
 		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	for _, glob := range s.globs {
+		if glob.matches(h) {
 			return true
 		}
 	}

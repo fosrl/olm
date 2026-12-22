@@ -111,6 +111,56 @@ func TestUpstreamRoutes(t *testing.T) {
 	}
 }
 
+func TestHostPatterns(t *testing.T) {
+	var s hostSet
+	for _, p := range []string{"api.example.com", "*.example.org", "bedrock-runtime.*.amazonaws.com", "*-aiplatform.googleapis.com"} {
+		s.add(p)
+	}
+	for host, want := range map[string]bool{
+		"api.example.com": true,
+		"x.example.com":   false,
+		"a.b.example.org": true,
+		"bedrock-runtime.us-east-1.amazonaws.com": true,
+		"Bedrock-Runtime.EU-West-1.amazonaws.com": true,
+		"bedrock-runtime.amazonaws.com":           false,
+		"bedrock-runtime..amazonaws.com":          false,
+		"bedrock-runtime.a.b.amazonaws.com":       false,
+		"s3.us-east-1.amazonaws.com":              false,
+		"us-central1-aiplatform.googleapis.com":   true,
+		"storage.googleapis.com":                  false,
+	} {
+		if got := s.contains(host); got != want {
+			t.Errorf("contains(%q) = %v, want %v", host, got, want)
+		}
+	}
+}
+
+func TestUpstreamRouteWithModelInPath(t *testing.T) {
+	const host = "generativelanguage.googleapis.com"
+	const path = "/v1beta/models/*:streamGenerateContent"
+	apps := testApps()
+	apps[0].Upstream = &Upstream{
+		URL:    "https://ai.corp.example",
+		Routes: []Route{{Host: host, Path: path, GatewayPath: path}},
+	}
+	app := Compile(&Policy{Apps: apps}).apps[0]
+
+	u := app.upstreamFor(host, "/v1beta/models/gemini-3.6-flash:streamGenerateContent", "key=user-key&alt=sse")
+	if u == nil || u.String() != "https://ai.corp.example/v1beta/models/gemini-3.6-flash:streamGenerateContent?alt=sse" {
+		t.Fatalf("upstream = %v", u)
+	}
+	for _, other := range []string{
+		"/v1beta/models/:streamGenerateContent",
+		"/v1beta/models/a/b:streamGenerateContent",
+		"/v1beta/models/gemini-3.6-flash:countTokens",
+		"/v1beta/models/gemini-3.6-flash",
+	} {
+		if u := app.upstreamFor(host, other, ""); u != nil {
+			t.Errorf("%s went to %v, want the provider", other, u)
+		}
+	}
+}
+
 // piiRules mirrors two of the server's PII template rules.
 func piiRules() []RegexRule {
 	return []RegexRule{

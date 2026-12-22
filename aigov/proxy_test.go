@@ -250,7 +250,7 @@ func TestUpstreamGoesToGatewayWithoutUserKey(t *testing.T) {
 	h := newTestHandler(t, p)
 	rec := serve(h, http.MethodPost, "https://api.anthropic.com:"+provider.port()+"/v1/messages?beta=true", "claude-cli/2",
 		`{"content":"hi bob@example.com"}`,
-		map[string]string{"X-Api-Key": "sk-user", "Authorization": "Bearer user", "Content-Type": "application/json"})
+		map[string]string{"X-Api-Key": "sk-user", "X-Goog-Api-Key": "user", "Authorization": "Bearer user", "Content-Type": "application/json"})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body %s", rec.Code, rec.Body.String())
 	}
@@ -264,7 +264,7 @@ func TestUpstreamGoesToGatewayWithoutUserKey(t *testing.T) {
 	if req.URL.Path != "/v1/messages" || req.URL.RawQuery != "beta=true" {
 		t.Errorf("gateway got %s", req.URL)
 	}
-	if req.Header.Get("X-Api-Key") != "" || req.Header.Get("Authorization") != "" {
+	if req.Header.Get("X-Api-Key") != "" || req.Header.Get("X-Goog-Api-Key") != "" || req.Header.Get("Authorization") != "" {
 		t.Error("the user's API key must not reach the gateway")
 	}
 	if body != `{"content":"hi [EMAIL]"}` {
