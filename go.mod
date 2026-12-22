@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/Microsoft/go-winio v0.6.4
-	github.com/fosrl/newt v1.22.0
+	github.com/fosrl/newt v1.23.0
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/google/nftables v0.3.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
@@ -34,4 +34,4 @@ require (
 )
 
 // To be used ONLY for local development
-replace github.com/fosrl/newt => ../newt
+// replace github.com/fosrl/newt => ../newt
