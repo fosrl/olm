@@ -1,6 +1,7 @@
 package peers
 
 import (
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -59,10 +60,15 @@ func ConfigurePeer(dev *device.Device, siteConfig SiteConfig, privateKey wgtypes
 		}
 	}
 
+	publicKeyHex, err := KeyToHex(siteConfig.PublicKey)
+	if err != nil {
+		return fmt.Errorf("site %d: %w", siteConfig.SiteId, err)
+	}
+
 	// Construct WireGuard config for this peer
 	var configBuilder strings.Builder
-	configBuilder.WriteString(fmt.Sprintf("private_key=%s\n", util.FixKey(privateKey.String())))
-	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", util.FixKey(siteConfig.PublicKey)))
+	configBuilder.WriteString(fmt.Sprintf("private_key=%s\n", hex.EncodeToString(privateKey[:])))
+	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", publicKeyHex))
 
 	// Add each allowed IP separately
 	for _, allowedIP := range allowedIPs {
@@ -84,15 +90,20 @@ func ConfigurePeer(dev *device.Device, siteConfig SiteConfig, privateKey wgtypes
 
 // RemovePeer removes a peer from the WireGuard device
 func RemovePeer(dev *device.Device, siteId int, publicKey string) error {
+	publicKeyHex, err := KeyToHex(publicKey)
+	if err != nil {
+		return fmt.Errorf("site %d: %w", siteId, err)
+	}
+
 	// Construct WireGuard config to remove the peer
 	var configBuilder strings.Builder
-	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", util.FixKey(publicKey)))
+	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", publicKeyHex))
 	configBuilder.WriteString("remove=true\n")
 
 	config := configBuilder.String()
 	logger.Debug("Removing peer with config: %s", config)
 
-	err := dev.IpcSet(config)
+	err = dev.IpcSet(config)
 	if err != nil {
 		return fmt.Errorf("failed to remove WireGuard peer: %v", err)
 	}
@@ -102,15 +113,20 @@ func RemovePeer(dev *device.Device, siteId int, publicKey string) error {
 
 // AddAllowedIP adds a single allowed IP to an existing peer without reconfiguring the entire peer
 func AddAllowedIP(dev *device.Device, publicKey string, allowedIP string) error {
+	publicKeyHex, err := KeyToHex(publicKey)
+	if err != nil {
+		return err
+	}
+
 	var configBuilder strings.Builder
-	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", util.FixKey(publicKey)))
+	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", publicKeyHex))
 	configBuilder.WriteString("update_only=true\n")
 	configBuilder.WriteString(fmt.Sprintf("allowed_ip=%s\n", allowedIP))
 
 	config := configBuilder.String()
 	logger.Debug("Adding allowed IP to peer with config: %s", config)
 
-	err := dev.IpcSet(config)
+	err = dev.IpcSet(config)
 	if err != nil {
 		return fmt.Errorf("failed to add allowed IP to WireGuard peer: %v", err)
 	}
@@ -121,8 +137,13 @@ func AddAllowedIP(dev *device.Device, publicKey string, allowedIP string) error 
 // RemoveAllowedIP removes a single allowed IP from an existing peer by replacing the allowed IPs list
 // This requires providing all the allowed IPs that should remain after removal
 func RemoveAllowedIP(dev *device.Device, publicKey string, remainingAllowedIPs []string) error {
+	publicKeyHex, err := KeyToHex(publicKey)
+	if err != nil {
+		return err
+	}
+
 	var configBuilder strings.Builder
-	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", util.FixKey(publicKey)))
+	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", publicKeyHex))
 	configBuilder.WriteString("update_only=true\n")
 	configBuilder.WriteString("replace_allowed_ips=true\n")
 
@@ -134,7 +155,7 @@ func RemoveAllowedIP(dev *device.Device, publicKey string, remainingAllowedIPs [
 	config := configBuilder.String()
 	logger.Debug("Removing allowed IP from peer with config: %s", config)
 
-	err := dev.IpcSet(config)
+	err = dev.IpcSet(config)
 	if err != nil {
 		return fmt.Errorf("failed to remove allowed IP from WireGuard peer: %v", err)
 	}
@@ -144,15 +165,20 @@ func RemoveAllowedIP(dev *device.Device, publicKey string, remainingAllowedIPs [
 
 // UpdatePersistentKeepalive updates the persistent keepalive interval for a peer without recreating it
 func UpdatePersistentKeepalive(dev *device.Device, publicKey string, interval int) error {
+	publicKeyHex, err := KeyToHex(publicKey)
+	if err != nil {
+		return err
+	}
+
 	var configBuilder strings.Builder
-	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", util.FixKey(publicKey)))
+	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", publicKeyHex))
 	configBuilder.WriteString("update_only=true\n")
 	configBuilder.WriteString(fmt.Sprintf("persistent_keepalive_interval=%d\n", interval))
 
 	config := configBuilder.String()
 	logger.Debug("Updating persistent keepalive for peer with config: %s", config)
 
-	err := dev.IpcSet(config)
+	err = dev.IpcSet(config)
 	if err != nil {
 		return fmt.Errorf("failed to update persistent keepalive for WireGuard peer: %v", err)
 	}
@@ -161,8 +187,5 @@ func UpdatePersistentKeepalive(dev *device.Device, publicKey string, interval in
 }
 
 func formatEndpoint(endpoint string) string {
-	if strings.Contains(endpoint, ":") {
-		return endpoint
-	}
-	return endpoint + ":51820"
+	return util.WithDefaultPort(endpoint, 51820)
 }

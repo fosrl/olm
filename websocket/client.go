@@ -12,8 +12,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +23,7 @@ import (
 	"software.sslmate.com/src/go-pkcs12"
 
 	"github.com/fosrl/newt/logger"
+	"github.com/fosrl/newt/nat64"
 	"github.com/fosrl/newt/util"
 	"github.com/gorilla/websocket"
 )
@@ -227,14 +230,42 @@ func (c *Client) dialContext(ctx context.Context, network, addr string) (net.Con
 
 	dialer := net.Dialer{Timeout: 10 * time.Second}
 	var lastErr error
-	for _, ip := range ips {
+	for _, ip := range withNAT64(ips) {
 		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
 		if err == nil {
 			return conn, nil
 		}
+		if lastErr != nil {
+			logger.Debug("websocket: dial to %s failed: %v", host, lastErr)
+		}
 		lastErr = err
 	}
 	return nil, lastErr
+}
+
+// withNAT64 appends, after the resolved addresses, the NAT64-synthesized
+// form of each IPv4 one when the network has a NAT64 prefix (see package
+// nat64). On an IPv6-only network the IPv4 dial fails at once with "network
+// is unreachable" and the synthesized address is the one that connects; Go
+// never gets the OS's own synthesis because it does not dial through
+// getaddrinfo. The synthesized addresses are not reported to onDialTargets:
+// those are used for IPv4 bypass routes, and the provider's own IPv6 traffic
+// does not need one. See https://github.com/fosrl/apple/issues/88.
+func withNAT64(ips []string) []string {
+	if !nat64.Current().IsValid() {
+		return ips
+	}
+	out := append([]string(nil), ips...)
+	for _, ip := range ips {
+		addr, err := netip.ParseAddr(ip)
+		if err != nil {
+			continue
+		}
+		if synth, ok := nat64.Synthesize(addr); ok && !slices.Contains(out, synth.String()) {
+			out = append(out, synth.String())
+		}
+	}
+	return out
 }
 
 // NewClient creates a new websocket client

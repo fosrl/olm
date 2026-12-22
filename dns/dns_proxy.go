@@ -48,19 +48,21 @@ type DNSProxy struct {
 	middleDevice *device.MiddleDevice // Reference to MiddleDevice for packet filtering and TUN writes
 	recordStore  *DNSRecordStore      // Local DNS records
 
-	// matchDomains lists the FQDN wildcard patterns (using * and ? wildcards, see
-	// matchWildcard) that this proxy is responsible for. Queries whose name matches
-	// one of these patterns are checked against local records and, failing that,
-	// forwarded to upstreamDNS. Queries that match none of the patterns are sent
-	// directly to localDNS instead, bypassing local records and upstreamDNS
-	// entirely. An empty matchDomains means "match everything" (i.e. behave as if
-	// this feature were not configured).
-	matchDomains []string
+	// matchDomains lists the domains this proxy is responsible for, as FQDN
+	// wildcard patterns (using * and ? wildcards, see matchWildcard), each
+	// with where to send the names it matches (see MatchDomain). A query whose
+	// name matches an entry is checked against local records and, failing
+	// that, forwarded to the first matching entry's servers, or to upstreamDNS
+	// when that entry has none. Queries that match no entry are sent directly
+	// to localDNS instead, bypassing local records and upstreamDNS entirely.
+	// An empty matchDomains means "match everything" (i.e. behave as if this
+	// feature were not configured).
+	matchDomains []matchRoute
 	// localDNS holds the host's own system DNS servers (as reported by
 	// SystemDNSMonitor / PublicDNS), used to resolve queries that don't match
 	// matchDomains rather than sending them upstream or through the tunnel.
-	localDNS   []string
-	matchMu    sync.RWMutex
+	localDNS []string
+	matchMu  sync.RWMutex
 
 	// Tunnel DNS fields - for sending queries over WireGuard
 	tunnelIP          netip.Addr   // WireGuard interface IP (source for tunneled queries)
@@ -68,6 +70,13 @@ type DNSProxy struct {
 	tunnelEp          *channel.Endpoint
 	tunnelActivePorts map[uint16]bool
 	tunnelPortsLock   sync.Mutex
+	// tunnelInitMu guards creating the tunnel netstack, which happens on
+	// first use: when tunnel DNS is turned on, or when a match domain sends
+	// its queries through the tunnel. started records that Start has run, so
+	// the netstack's packet sender is started with it or right after.
+	tunnelInitMu        sync.Mutex
+	started             bool
+	tunnelSenderRunning bool
 
 	// jitHandler is called when a local record is resolved for a site that may not be
 	// connected yet, giving the caller a chance to initiate a JIT connection.
@@ -95,6 +104,11 @@ type DNSProxy struct {
 	// example.com is blocked. A name it matches is never blocked. Swapped
 	// whole like blocklist.
 	allowList atomic.Pointer[Blocklist]
+	// intercept reports hosts whose traffic olm's AI governance proxy
+	// handles. While interceptActive is set, lookups of them answer with
+	// proxyIP like block page names. Nil intercepts nothing.
+	intercept       atomic.Pointer[func(host string) bool]
+	interceptActive atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -103,12 +117,13 @@ type DNSProxy struct {
 
 // NewDNSProxy creates a new DNS proxy.
 //
-// matchDomains, if non-empty, restricts local-record lookup and upstream
-// forwarding to queries whose name matches one of the given wildcard patterns
-// (see matchWildcard). Queries that match none of the patterns are instead
-// forwarded directly to localDNS (the host's own system DNS servers). Pass an
-// empty matchDomains to match every query, preserving prior behavior.
-func NewDNSProxy(middleDevice *device.MiddleDevice, mtu int, utilitySubnet string, upstreamDns []string, tunnelDns bool, tunnelIP string, matchDomains []string, localDNS []string) (*DNSProxy, error) {
+// matchDomains, if non-empty, restricts local-record lookup and forwarding to
+// queries whose name matches one of the entries' wildcard patterns (see
+// matchWildcard), and says where each entry's queries go (see MatchDomain).
+// Queries that match no entry are instead forwarded directly to localDNS (the
+// host's own system DNS servers). Pass an empty matchDomains to match every
+// query, preserving prior behavior.
+func NewDNSProxy(middleDevice *device.MiddleDevice, mtu int, utilitySubnet string, upstreamDns []string, tunnelDns bool, tunnelIP string, matchDomains []MatchDomain, localDNS []string) (*DNSProxy, error) {
 	proxyIP, err := PickIPFromSubnet(utilitySubnet)
 	if err != nil {
 		return nil, fmt.Errorf("failed to pick DNS proxy IP from subnet: %v", err)
@@ -128,7 +143,7 @@ func NewDNSProxy(middleDevice *device.MiddleDevice, mtu int, utilitySubnet strin
 		tunnelDNS:         tunnelDns,
 		recordStore:       NewDNSRecordStore(),
 		tunnelActivePorts: make(map[uint16]bool),
-		matchDomains:      matchDomains,
+		matchDomains:      compileMatchDomains(matchDomains),
 		localDNS:          localDNS,
 		ctx:               ctx,
 		cancel:            cancel,
@@ -184,12 +199,53 @@ func NewDNSProxy(middleDevice *device.MiddleDevice, mtu int, utilitySubnet strin
 		}
 
 		// TODO: DO WE NEED TO ESTABLISH ANOTHER NETSTACK HERE OR CAN WE COMBINE WITH WGTESTER?
-		if err := proxy.initTunnelNetstack(); err != nil {
+		if err := proxy.ensureTunnelNetstack(); err != nil {
 			return nil, fmt.Errorf("failed to initialize tunnel netstack: %v", err)
+		}
+	} else if routesUseTunnel(proxy.matchDomains) {
+		// A match domain sends its queries through the tunnel even though
+		// tunnel DNS is off. Failing here would take down all DNS, so those
+		// queries fail instead.
+		if err := proxy.ensureTunnelNetstack(); err != nil {
+			logger.Error("Failed to set up DNS through the tunnel for match domains: %v", err)
 		}
 	}
 
 	return proxy, nil
+}
+
+// ensureTunnelNetstack creates the netstack that sends queries through the
+// tunnel, if it doesn't exist yet, and starts its packet sender once the
+// proxy has started.
+func (p *DNSProxy) ensureTunnelNetstack() error {
+	p.tunnelInitMu.Lock()
+	defer p.tunnelInitMu.Unlock()
+
+	if p.ctx.Err() != nil {
+		return fmt.Errorf("DNS proxy is stopped")
+	}
+	if p.tunnelStack == nil {
+		if !p.tunnelIP.IsValid() {
+			return fmt.Errorf("tunnel IP not set")
+		}
+		if err := p.initTunnelNetstack(); err != nil {
+			return err
+		}
+	}
+	if p.started && !p.tunnelSenderRunning {
+		p.tunnelSenderRunning = true
+		p.wg.Add(1)
+		go p.runTunnelPacketSender()
+	}
+	return nil
+}
+
+// getTunnelStack returns the tunnel netstack, or nil if it hasn't been
+// created.
+func (p *DNSProxy) getTunnelStack() *stack.Stack {
+	p.tunnelInitMu.Lock()
+	defer p.tunnelInitMu.Unlock()
+	return p.tunnelStack
 }
 
 // initTunnelNetstack creates a separate netstack for outbound DNS queries through the tunnel
@@ -286,11 +342,17 @@ func (p *DNSProxy) Start() error {
 	go p.runTCPDNSListener()
 	go p.runPacketSender()
 
-	// Start tunnel packet sender if tunnel DNS is enabled
-	if p.tunnelDNS {
+	// Start the tunnel packet sender if the tunnel netstack exists already
+	// (tunnel DNS is on, or a match domain uses the tunnel). If it is created
+	// later, ensureTunnelNetstack starts the sender then.
+	p.tunnelInitMu.Lock()
+	p.started = true
+	if p.tunnelStack != nil && !p.tunnelSenderRunning {
+		p.tunnelSenderRunning = true
 		p.wg.Add(1)
 		go p.runTunnelPacketSender()
 	}
+	p.tunnelInitMu.Unlock()
 
 	logger.Info("DNS proxy started on %s:%d (tunnelDNS=%v)", p.proxyIP.String(), DNSPort, p.tunnelDNS)
 	return nil
@@ -298,13 +360,18 @@ func (p *DNSProxy) Start() error {
 
 // Stop stops the DNS proxy
 func (p *DNSProxy) Stop() {
+	// Cancel under tunnelInitMu so ensureTunnelNetstack can't create the
+	// tunnel netstack, or start its sender, after this point.
+	p.tunnelInitMu.Lock()
+	p.cancel()
+	p.tunnelInitMu.Unlock()
+
 	if p.middleDevice != nil {
 		p.middleDevice.RemoveRule(p.proxyIP)
-		if p.tunnelDNS && p.tunnelIP.IsValid() {
+		if p.tunnelStack != nil && p.tunnelIP.IsValid() {
 			p.middleDevice.RemoveRule(p.tunnelIP)
 		}
 	}
-	p.cancel()
 
 	// Flush any pending query log entries while the websocket is still up.
 	p.SetQueryLogSender(nil)
@@ -508,7 +575,8 @@ func (p *DNSProxy) handleDNSQuery(udpConn *gonet.UDPConn, queryData []byte, clie
 
 // resolve answers a query, whichever transport it arrived on: blocked names
 // first, then the host's own DNS servers for names outside matchDomains,
-// then local records, then the upstream servers. When no server answers it
+// then local records, then the matching entry's own servers or else the
+// upstream servers. When no server answers it
 // returns SERVFAIL, so the client can move on instead of waiting for its
 // own timeout. It returns nil only for a query with no question.
 func (p *DNSProxy) resolve(msg *dns.Msg) *dns.Msg {
@@ -543,10 +611,18 @@ func (p *DNSProxy) resolve(msg *dns.Msg) *dns.Msg {
 
 	p.logQuery(question.Name, QueryActionAllowed)
 
+	// Hosts of governed AI apps go to the proxy on proxyIP, which forwards
+	// what it lets through to the real host.
+	if p.Intercepted(question.Name) {
+		logger.Debug("Sending DNS query for %s to the AI governance proxy", question.Name)
+		return p.blockPageResponse(msg, question)
+	}
+
 	// If matchDomains is configured and this query's name doesn't match any of
 	// the configured patterns, skip local records and upstream entirely and
 	// send it straight to the host's own system DNS servers.
-	if !p.matchesConfiguredDomains(question.Name) {
+	route, matched := p.routeFor(question.Name)
+	if !matched {
 		logger.Debug("Query for %s does not match configured domains, forwarding to local DNS %v", question.Name, p.getLocalDNS())
 		response := forwardWithEDNS(msg, p.forwardToLocalDNS)
 		if response == nil {
@@ -572,10 +648,14 @@ func (p *DNSProxy) resolve(msg *dns.Msg) *dns.Msg {
 		}
 	}
 
-	// If no local records, forward to upstream
+	// If no local records, forward to the matching entry's servers, or to
+	// the upstream servers when it has none.
 	if response == nil {
-		logger.Debug("No local record for %s, forwarding upstream to %v", question.Name, p.upstreamDNS)
-		response = forwardWithEDNS(msg, p.forwardToUpstream)
+		servers, tunnel := p.routeTarget(route)
+		logger.Debug("No local record for %s, forwarding to %v (tunnel=%v)", question.Name, servers, tunnel)
+		response = forwardWithEDNS(msg, func(query *dns.Msg) *dns.Msg {
+			return p.forwardToServers(servers, tunnel, query)
+		})
 	}
 
 	if response == nil {
@@ -699,6 +779,87 @@ func (p *DNSProxy) hasLocalAddressRecord(name string) bool {
 // page server uses it to decide which names it answers for.
 func (p *DNSProxy) PageBlocked(host string) bool {
 	return p.blockDecision(host) == blockWithPage
+}
+
+// Intercepted reports whether lookups of name answer with the proxy's own
+// address for the AI governance proxy. Names with a local record (Pangolin
+// aliases) are never intercepted.
+func (p *DNSProxy) Intercepted(name string) bool {
+	if !p.interceptActive.Load() {
+		return false
+	}
+	fn := p.intercept.Load()
+	if fn == nil || !(*fn)(strings.TrimSuffix(name, ".")) {
+		return false
+	}
+	return !p.hasLocalAddressRecord(name)
+}
+
+// SetInterceptor sets the function that picks the hosts sent to the AI
+// governance proxy. Pass nil to intercept nothing.
+func (p *DNSProxy) SetInterceptor(fn func(host string) bool) {
+	if fn == nil {
+		p.intercept.Store(nil)
+		return
+	}
+	p.intercept.Store(&fn)
+}
+
+// SetInterceptActive sets whether intercepted hosts resolve to the proxy. Only
+// set it while the server on ports 80 and 443 (see ListenTCP) runs.
+func (p *DNSProxy) SetInterceptActive(active bool) {
+	p.interceptActive.Store(active)
+}
+
+// ResolveUpstream looks up host's addresses the way the proxy resolves names
+// it does not answer itself (local records, then upstream or local DNS),
+// skipping blocking and interception. The AI governance proxy uses it to reach
+// the real host: the system resolver points back at this proxy.
+func (p *DNSProxy) ResolveUpstream(ctx context.Context, host string) ([]netip.Addr, error) {
+	name := dns.Fqdn(strings.ToLower(host))
+	var addrs []netip.Addr
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		query := new(dns.Msg)
+		query.SetQuestion(name, qtype)
+		question := query.Question[0]
+		var response *dns.Msg
+		if route, matched := p.routeFor(name); matched {
+			response = p.checkLocalRecords(query, question)
+			if response == nil {
+				servers, tunnel := p.routeTarget(route)
+				response = forwardWithEDNS(query, func(q *dns.Msg) *dns.Msg {
+					return p.forwardToServers(servers, tunnel, q)
+				})
+			}
+		} else {
+			response = forwardWithEDNS(query, p.forwardToLocalDNS)
+		}
+		if response == nil {
+			continue
+		}
+		for _, rr := range response.Answer {
+			switch r := rr.(type) {
+			case *dns.A:
+				if a, ok := netip.AddrFromSlice(r.A.To4()); ok {
+					addrs = append(addrs, a)
+				}
+			case *dns.AAAA:
+				if a, ok := netip.AddrFromSlice(r.AAAA); ok {
+					addrs = append(addrs, a)
+				}
+			}
+		}
+		if len(addrs) > 0 {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("could not resolve %s", host)
+	}
+	return addrs, nil
 }
 
 // blockPageResponse answers a query for a domain that gets the block page: an
@@ -886,26 +1047,46 @@ func (p *DNSProxy) checkLocalRecords(query *dns.Msg, question dns.Question) *dns
 	return response
 }
 
-// matchesConfiguredDomains reports whether name matches one of the configured
-// matchDomains wildcard patterns. If matchDomains is empty, every name is
-// considered a match (i.e. the feature is disabled).
-func (p *DNSProxy) matchesConfiguredDomains(name string) bool {
+// routeFor finds the matchDomains entry that handles name: the first one,
+// in list order, whose pattern matches. matched is false when matchDomains is
+// configured and no entry matches. If matchDomains is empty, every name is
+// matched (i.e. the feature is disabled) with a zero route, which uses the
+// upstream servers and the tunnel DNS setting.
+func (p *DNSProxy) routeFor(name string) (route matchRoute, matched bool) {
 	p.matchMu.RLock()
-	patterns := p.matchDomains
+	routes := p.matchDomains
 	p.matchMu.RUnlock()
 
-	if len(patterns) == 0 {
-		return true
+	if len(routes) == 0 {
+		return matchRoute{}, true
 	}
 
 	name = strings.ToLower(dns.Fqdn(name))
-	for _, pattern := range patterns {
-		pattern = strings.ToLower(dns.Fqdn(pattern))
-		if matchWildcard(pattern, name) {
-			return true
+	for _, r := range routes {
+		if matchWildcard(r.pattern, name) {
+			return r, true
 		}
 	}
-	return false
+	return matchRoute{}, false
+}
+
+// routeTarget returns the servers a matched query goes to, and whether they
+// are queried through the tunnel. A route without servers uses the first two
+// upstream servers (primary and secondary); one without a tunnel setting uses
+// the proxy's.
+func (p *DNSProxy) routeTarget(route matchRoute) (servers []string, tunnel bool) {
+	servers = route.servers
+	if len(servers) == 0 {
+		servers = p.upstreamDNS
+		if len(servers) > 2 {
+			servers = servers[:2]
+		}
+	}
+	tunnel = p.tunnelDNS
+	if route.tunnel != nil {
+		tunnel = *route.tunnel
+	}
+	return servers, tunnel
 }
 
 // getLocalDNS returns the currently configured local (system) DNS servers.
@@ -938,14 +1119,22 @@ func (p *DNSProxy) forwardToLocalDNS(query *dns.Msg) *dns.Msg {
 	return nil
 }
 
-// SetMatchDomains replaces the list of wildcard domain patterns (see
-// matchWildcard) that this proxy checks against local records / upstream DNS.
-// Queries not matching any pattern are sent to localDNS instead. Pass an
-// empty slice to match every query (i.e. disable filtering).
-func (p *DNSProxy) SetMatchDomains(patterns []string) {
+// SetMatchDomains replaces the match domains: the wildcard patterns (see
+// matchWildcard) this proxy checks against local records and forwards, each
+// with where its queries go (see MatchDomain). Queries not matching any entry
+// are sent to localDNS instead. Pass an empty slice to match every query
+// (i.e. disable filtering).
+func (p *DNSProxy) SetMatchDomains(entries []MatchDomain) {
+	routes := compileMatchDomains(entries)
+	if routesUseTunnel(routes) {
+		if err := p.ensureTunnelNetstack(); err != nil {
+			logger.Error("Failed to set up DNS through the tunnel for match domains: %v", err)
+		}
+	}
+
 	p.matchMu.Lock()
 	defer p.matchMu.Unlock()
-	p.matchDomains = patterns
+	p.matchDomains = routes
 }
 
 // SetLocalDNS replaces the list of local (host system) DNS servers used to
@@ -957,25 +1146,31 @@ func (p *DNSProxy) SetLocalDNS(servers []string) {
 	p.localDNS = servers
 }
 
-// forwardToUpstream forwards a DNS query to upstream DNS servers
-func (p *DNSProxy) forwardToUpstream(query *dns.Msg) *dns.Msg {
-	// Try primary DNS server
-	response, err := p.queryUpstream(p.upstreamDNS[0], query, 2*time.Second)
-	if err != nil && len(p.upstreamDNS) > 1 {
-		// Try secondary DNS server
-		logger.Debug("Primary DNS failed, trying secondary: %v", err)
-		response, err = p.queryUpstream(p.upstreamDNS[1], query, 2*time.Second)
-		if err != nil {
-			logger.Error("Both DNS servers failed: %v", err)
-			return nil
+// forwardToServers forwards a DNS query to servers, trying each in order
+// until one answers, through the tunnel or over the host's network. It
+// returns nil when none answers.
+func (p *DNSProxy) forwardToServers(servers []string, tunnel bool, query *dns.Msg) *dns.Msg {
+	var lastErr error
+	for i, server := range servers {
+		if i > 0 {
+			logger.Debug("DNS server %s failed, trying %s: %v", servers[i-1], server, lastErr)
 		}
+		response, err := p.queryServer(server, tunnel, query, 2*time.Second)
+		if err == nil {
+			return response
+		}
+		lastErr = err
 	}
-	return response
+	if lastErr != nil {
+		logger.Error("All DNS servers %v failed: %v", servers, lastErr)
+	}
+	return nil
 }
 
-// queryUpstream sends a DNS query to upstream server
-func (p *DNSProxy) queryUpstream(server string, query *dns.Msg, timeout time.Duration) (*dns.Msg, error) {
-	if p.tunnelDNS {
+// queryServer sends a DNS query to server, through the tunnel or over the
+// host's network.
+func (p *DNSProxy) queryServer(server string, tunnel bool, query *dns.Msg, timeout time.Duration) (*dns.Msg, error) {
+	if tunnel {
 		return p.queryUpstreamTunnel(server, query, timeout)
 	}
 	return p.queryUpstreamDirect(server, query, timeout)
@@ -1055,7 +1250,8 @@ func (p *DNSProxy) queryUpstreamTunnel(server string, query *dns.Msg, timeout ti
 
 // dialTunnel creates a UDP connection through the tunnel netstack
 func (p *DNSProxy) dialTunnel(network, addr string) (net.Conn, uint16, error) {
-	if p.tunnelStack == nil {
+	tunnelStack := p.getTunnelStack()
+	if tunnelStack == nil {
 		return nil, 0, fmt.Errorf("tunnel netstack not initialized")
 	}
 
@@ -1089,7 +1285,7 @@ func (p *DNSProxy) dialTunnel(network, addr string) (net.Conn, uint16, error) {
 		Port: uint16(raddr.Port),
 	}
 
-	conn, err := gonet.DialUDP(p.tunnelStack, laddr, raddrTcpip, ipv4.ProtocolNumber)
+	conn, err := gonet.DialUDP(tunnelStack, laddr, raddrTcpip, ipv4.ProtocolNumber)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1227,24 +1423,18 @@ func (p *DNSProxy) SetUpstreamDNS(servers []string) {
 }
 
 // SetTunnelDNS changes whether upstream DNS queries are sent over the
-// WireGuard tunnel (true) or directly via host networking (false). Only
-// takes effect for queries issued after the call; in-flight queries keep
-// using whichever path they already started on. Switching to true after the
-// proxy has already started lazily brings up the tunnel netstack and its
-// packet-forwarding goroutine if they weren't already running - NewDNSProxy
-// only does that eagerly when tunnelDns is true from the start.
+// WireGuard tunnel (true) or directly via host networking (false), for
+// match domains that don't set this themselves. Only takes effect for
+// queries issued after the call; in-flight queries keep using whichever path
+// they already started on. Switching to true lazily brings up the tunnel
+// netstack and its packet-forwarding goroutine if they weren't already
+// running.
 func (p *DNSProxy) SetTunnelDNS(tunnelDNS bool) {
-	if tunnelDNS && p.tunnelStack == nil {
-		if !p.tunnelIP.IsValid() {
-			logger.Warn("Cannot enable tunnel DNS: tunnel IP not set")
-			return
-		}
-		if err := p.initTunnelNetstack(); err != nil {
+	if tunnelDNS {
+		if err := p.ensureTunnelNetstack(); err != nil {
 			logger.Error("Failed to initialize tunnel netstack for tunnel DNS: %v", err)
 			return
 		}
-		p.wg.Add(1)
-		go p.runTunnelPacketSender()
 	}
 	p.tunnelDNS = tunnelDNS
 }

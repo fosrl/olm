@@ -55,6 +55,13 @@ func (o *Olm) connectExitNode(cfg ExitNodeConfig) error {
 		return nil
 	}
 
+	// Check the key before touching the current exit node or the interface,
+	// so a malformed message leaves the existing setup alone.
+	publicKeyHex, err := peers.KeyToHex(cfg.PublicKey)
+	if err != nil {
+		return fmt.Errorf("exit node: %w", err)
+	}
+
 	if o.exitNode != nil && o.exitNode.PublicKey != cfg.PublicKey {
 		logger.Info("Switching exit nodes, removing previous exit node peer")
 		if err := o.removeExitNodePeerLocked(); err != nil {
@@ -62,14 +69,11 @@ func (o *Olm) connectExitNode(cfg ExitNodeConfig) error {
 		}
 	}
 
-	endpoint := cfg.Endpoint
-	if !strings.Contains(endpoint, ":") {
-		relayPort := cfg.RelayPort
-		if relayPort == 0 {
-			relayPort = 21820
-		}
-		endpoint = fmt.Sprintf("%s:%d", endpoint, relayPort)
+	relayPort := cfg.RelayPort
+	if relayPort == 0 {
+		relayPort = 21820
 	}
+	endpoint := util.WithDefaultPort(cfg.Endpoint, int(relayPort))
 
 	resolvedEndpoint, err := util.ResolveDomain(endpoint)
 	if err != nil {
@@ -102,7 +106,7 @@ func (o *Olm) connectExitNode(cfg ExitNodeConfig) error {
 	wgConfig := fmt.Sprintf(`public_key=%s
 allowed_ip=%s
 endpoint=%s
-persistent_keepalive_interval=%d`, util.FixKey(cfg.PublicKey), allowedIP, resolvedEndpoint, persistentKeepalive)
+persistent_keepalive_interval=%d`, publicKeyHex, allowedIP, resolvedEndpoint, persistentKeepalive)
 
 	if err := dev.IpcSet(wgConfig); err != nil {
 		return fmt.Errorf("failed to configure exit node peer: %w", err)

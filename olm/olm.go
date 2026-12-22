@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -25,6 +24,7 @@ import (
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/network"
 	"github.com/fosrl/newt/util"
+	"github.com/fosrl/olm/aigov"
 	"github.com/fosrl/olm/api"
 	"github.com/fosrl/olm/blockpage"
 	olmDevice "github.com/fosrl/olm/device"
@@ -80,6 +80,13 @@ type Olm struct {
 	blockPageServer  *blockpage.Server
 	blockPageProxy   *dns.DNSProxy
 	blockPageLastErr string
+	// aiPolicy is the latest AI governance policy (nil when none) and
+	// aiHandler the proxy that enforces it, created on first use and kept
+	// for the life of the Olm. Guarded by aiMu.
+	aiMu        sync.Mutex
+	aiPolicy    *aigov.Policy
+	aiHandler   *aigov.Handler
+	aiLogEvents bool
 	// pendingSystemDNS holds a SetSystemDNS report received before dnsMonitor exists
 	// (e.g. Android/iOS push a value while the tunnel is still starting up), so it
 	// isn't silently dropped. Drained into dnsMonitor as soon as StartTunnel creates it.
@@ -138,6 +145,14 @@ type Olm struct {
 	physicalBindMu     sync.Mutex
 	physicalBindCancel context.CancelFunc
 	physicalBindPin    interfacePin
+
+	// endpointFamily* run the watcher that picks exit node addresses again
+	// when the host's address families change (see endpoint_family.go).
+	// endpointRefreshMu serializes the refreshes themselves.
+	endpointFamilyMu     sync.Mutex
+	endpointFamilyCancel context.CancelFunc
+	lastFamilies         util.Families
+	endpointRefreshMu    sync.Mutex
 
 	// primaryTunnelIP is the site tunnel's own address (wgData.TunnelIP), set once
 	// per connect in handleConnect. It's the interface's first/primary address -
@@ -213,30 +228,6 @@ func (o *Olm) getPeerManager() *peers.PeerManager {
 	return pm
 }
 
-// sharedBindNetwork returns the network family to use for the shared UDP
-// socket (WireGuard + hole punch traffic). Everywhere but Windows this is a
-// real dual-stack "udp" wildcard bind, which is what lets the socket reach an
-// exit node/site over IPv6 when that's the only family the network path has
-// a route for (the tunnel payload itself is always IPv4 - see
-// network.ConfigureInterface - but the transport reaching the server/site
-// endpoint isn't restricted to IPv4).
-//
-// On Windows, a dual-stack wildcard bind is unreliable when another VPN's
-// virtual adapter is also active: Windows can select that adapter's IPv6
-// address as the implicit local address for a send to an IPv4 destination,
-// which the OS then rejects outright (WSAEINVAL, "The requested address is
-// not valid in its context"). RebindSocket already worked around this for
-// its own bind by using "udp4" explicitly; do the same here for the initial
-// bind so olm doesn't need a second VPN active to hit it. This does mean
-// Windows can't reach an IPv6-only exit node/site, same trade-off
-// RebindSocket already made. See https://github.com/fosrl/olm/issues/134.
-func sharedBindNetwork() string {
-	if runtime.GOOS == "windows" {
-		return "udp4"
-	}
-	return "udp"
-}
-
 // initTunnelInfo creates the shared UDP socket and holepunch manager.
 // This is used during initial tunnel setup and when switching organizations.
 func (o *Olm) initTunnelInfo(clientID string) error {
@@ -274,6 +265,7 @@ func (o *Olm) initTunnelInfo(clientID string) error {
 
 	o.sharedBind = sharedBind
 	o.startPhysicalBindWatcher(sharedBind, o.tunnelConfig.InterfaceName)
+	o.startEndpointFamilyWatcher()
 
 	// Add a reference for the hole punch senders (creator already has one reference for WireGuard)
 	sharedBind.AddRef()
@@ -765,6 +757,10 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 	// again whenever the user's effective blocklist changes.
 	o.websocket.RegisterHandler("olm/dns/blocklist", o.handleDNSBlocklist)
 
+	// Handler for the AI apps the user's roles block or regulate, sent after
+	// registration and whenever that changes.
+	o.websocket.RegisterHandler("olm/ai/policy", o.handleAIPolicy)
+
 	o.websocket.RegisterHandler("olm/ping/exitNodes", func(msg websocket.WSMessage) {
 		logger.Debug("Received exit node ping request")
 
@@ -1124,6 +1120,7 @@ func (o *Olm) Close() {
 	o.stopBlockPage()
 	o.apiServer.SetDNSBlockedProvider(nil)
 	o.clearDNSBlocklist()
+	o.clearAIGovernance()
 
 	// Close MiddleDevice first - this closes the TUN and signals the closed channel
 	// This unblocks the pump goroutine and allows WireGuard's TUN reader to exit
@@ -1158,6 +1155,7 @@ func (o *Olm) Close() {
 	}
 
 	o.stopPhysicalBindWatcher()
+	o.stopEndpointFamilyWatcher()
 
 	// Release the hole punch reference to the shared bind (WireGuard already
 	// released its reference via dev.Close())
@@ -1241,6 +1239,35 @@ func (o *Olm) GetStatus() api.StatusResponse {
 
 func (o *Olm) SwitchOrg(orgID string) error {
 	logger.Info("Processing org switch request to orgId: %s", orgID)
+
+	// When the host app owns the TUN device (Apple, Android), StopTunnel
+	// closes the descriptor olm was given, so starting again from startConfig
+	// would reuse a stale number and the tunnel would never come up in the
+	// new org. Restart through the host instead, the same way as olm/restart:
+	// it supplies a fresh descriptor and starts from RestartTunnelConfig,
+	// which reads the org ID set here.
+	if o.startConfig.FileDescriptorTun != 0 {
+		if o.olmConfig.OnRestart == nil {
+			return fmt.Errorf("switching organizations while connected is not supported by this app: disconnect and connect again")
+		}
+		o.startConfig.OrgID = orgID
+		o.tunnelConfig.OrgID = orgID
+		o.apiServer.SetOrgID(orgID)
+		if !o.tunnelRunning {
+			return nil
+		}
+		// Cleared once the tunnel registers again (or is terminated).
+		o.apiServer.SetRestarting(true)
+		go o.olmConfig.OnRestart()
+		return nil
+	}
+
+	// Report the switch as a restart so UIs polling /status show the tunnel
+	// registering again instead of counting it as a lost connection.
+	if o.tunnelRunning {
+		o.apiServer.SetRestarting(true)
+	}
+
 	// stop the tunnel
 	if err := o.StopTunnel(); err != nil {
 		return fmt.Errorf("failed to stop existing tunnel: %w", err)
@@ -1498,7 +1525,10 @@ func (o *Olm) RebindSocket() error {
 		IP:   net.IPv4zero,
 	}
 
-	newConn, err = net.ListenUDP(sharedBindNetwork(), localAddr)
+	// Picked again on every rebind: the new network may not have the same
+	// address families as the old one.
+	bindNetwork := sharedBindNetwork()
+	newConn, err = net.ListenUDP(bindNetwork, localAddr)
 	if err != nil {
 		// If we can't reuse the port, find a new one
 		logger.Warn("Could not rebind to port %d, finding new port: %v", currentPort, err)
@@ -1512,7 +1542,7 @@ func (o *Olm) RebindSocket() error {
 			IP:   net.IPv4zero,
 		}
 
-		newConn, err = net.ListenUDP(sharedBindNetwork(), localAddr)
+		newConn, err = net.ListenUDP(bindNetwork, localAddr)
 		if err != nil {
 			return fmt.Errorf("failed to create new UDP socket: %w", err)
 		}
@@ -1535,6 +1565,15 @@ func (o *Olm) RebindSocket() error {
 	if pm := o.getPeerManager(); pm != nil {
 		pm.ReconcileGatewayBypassRoutes()
 	}
+
+	// The new network may not have the address family the exit node and
+	// relay endpoints were picked for. Drop the hole punch address cache now
+	// so the punch triggered below resolves again; moving the WireGuard
+	// endpoints needs DNS lookups, so it runs in the background.
+	if o.holePunchManager != nil {
+		o.holePunchManager.RefreshAddresses()
+	}
+	go o.refreshEndpointFamilies()
 
 	// Check if we're in low power mode before triggering hole punch
 	o.powerModeMu.Lock()

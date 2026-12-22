@@ -1,6 +1,7 @@
 package olm
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -12,7 +13,6 @@ import (
 
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/network"
-	"github.com/fosrl/newt/util"
 	olmDevice "github.com/fosrl/olm/device"
 	"github.com/fosrl/olm/dns"
 	"github.com/fosrl/olm/peers"
@@ -166,7 +166,7 @@ func (o *Olm) handleConnect(msg websocket.WSMessage) {
 	// side effect of configuring a site peer (see peers.ConfigurePeer) - if there are
 	// no sites (e.g. an exit-node-only connection), the interface would otherwise be
 	// brought up with no private key configured at all.
-	if err := o.dev.IpcSet(fmt.Sprintf("private_key=%s\n", util.FixKey(o.privateKey.String()))); err != nil {
+	if err := o.dev.IpcSet(fmt.Sprintf("private_key=%s\n", hex.EncodeToString(o.privateKey[:]))); err != nil {
 		logger.Error("Failed to set private key on WireGuard device: %v", err)
 	}
 
