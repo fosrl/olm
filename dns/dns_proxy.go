@@ -615,8 +615,7 @@ func (p *DNSProxy) resolve(msg *dns.Msg) *dns.Msg {
 	// what it lets through to the real host.
 	if p.Intercepted(question.Name) {
 		logger.Debug("Sending DNS query for %s to the AI governance proxy", question.Name)
-		p.writeResponse(udpConn, clientAddr, p.blockPageResponse(msg, question))
-		return
+		return p.blockPageResponse(msg, question)
 	}
 
 	// If matchDomains is configured and this query's name doesn't match any of
@@ -824,13 +823,16 @@ func (p *DNSProxy) ResolveUpstream(ctx context.Context, host string) ([]netip.Ad
 		query.SetQuestion(name, qtype)
 		question := query.Question[0]
 		var response *dns.Msg
-		if p.matchesConfiguredDomains(name) {
+		if route, matched := p.routeFor(name); matched {
 			response = p.checkLocalRecords(query, question)
 			if response == nil {
-				response = p.forwardToUpstream(query)
+				servers, tunnel := p.routeTarget(route)
+				response = forwardWithEDNS(query, func(q *dns.Msg) *dns.Msg {
+					return p.forwardToServers(servers, tunnel, q)
+				})
 			}
 		} else {
-			response = p.forwardToLocalDNS(query)
+			response = forwardWithEDNS(query, p.forwardToLocalDNS)
 		}
 		if response == nil {
 			continue
