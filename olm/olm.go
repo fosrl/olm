@@ -167,6 +167,9 @@ type Olm struct {
 	powerModeMu      sync.Mutex
 	wakeUpTimer      *time.Timer
 	wakeUpDebounce   time.Duration
+	// rebindMu serializes RebindSocket, which callers may run from any
+	// thread, with itself and with releasing sharedBind.
+	rebindMu sync.Mutex
 
 	olmCtx       context.Context
 	tunnelCancel context.CancelFunc
@@ -1151,12 +1154,14 @@ func (o *Olm) Close() {
 
 	// Release the hole punch reference to the shared bind (WireGuard already
 	// released its reference via dev.Close())
+	o.rebindMu.Lock()
 	if o.sharedBind != nil {
 		logger.Debug("Releasing shared bind (refcount before release: %d)", o.sharedBind.GetRefCount())
 		_ = o.sharedBind.Release()
 		logger.Info("Released shared UDP bind")
 		o.sharedBind = nil
 	}
+	o.rebindMu.Unlock()
 
 	logger.Info("Olm service stopped")
 }
@@ -1495,6 +1500,9 @@ func (o *Olm) PokeConnection() {
 // as the old socket becomes stale and can no longer route packets.
 // Call this method when detecting a network path change.
 func (o *Olm) RebindSocket() error {
+	o.rebindMu.Lock()
+	defer o.rebindMu.Unlock()
+
 	if o.sharedBind == nil {
 		return fmt.Errorf("shared bind is not initialized")
 	}
@@ -1574,6 +1582,13 @@ func (o *Olm) RebindSocket() error {
 
 	// Only trigger hole punch if not in low power mode
 	if !isLowPower && o.holePunchManager != nil {
+		// The peer checks back off to 30s while connections are stable; check
+		// again soon, as the paths of the old network are likely dead.
+		if pm := o.getPeerManager(); pm != nil {
+			if peerMonitor := pm.GetPeerMonitor(); peerMonitor != nil {
+				peerMonitor.ResetPeerHolepunchInterval()
+			}
+		}
 		o.holePunchManager.TriggerHolePunch()
 		o.holePunchManager.ResetServerHolepunchInterval()
 		logger.Info("Triggered hole punch after socket rebind")
