@@ -18,6 +18,11 @@ const defaultPollInterval = 30 * time.Second
 // answer a health-check query before considering it unusable.
 const dnsHealthCheckTimeout = 2 * time.Second
 
+// dnsRetryDelay is how long to wait before checking a candidate list again
+// when none of its servers answered. It doubles up to defaultPollInterval.
+// A variable so tests can shorten it.
+var dnsRetryDelay = 1 * time.Second
+
 // SystemDNSMonitor monitors the host system's DNS configuration and notifies
 // callers when it changes. The reported servers are in "host:port" format
 // (e.g. "8.8.8.8:53") and can be used directly as UpstreamDNS and PublicDNS.
@@ -188,11 +193,46 @@ func (m *SystemDNSMonitor) applyCandidates(raw []string) {
 	logger.Debug("System DNS candidates changed, health-checking: %v", raw)
 	validated := filterUnreachable(raw)
 	if len(validated) == 0 {
-		logger.Warn("None of the detected DNS servers answered a health-check query, keeping previous value: %v", raw)
+		logger.Warn("None of the detected DNS servers answered a health-check query, keeping previous value and retrying: %v", raw)
+		go m.retry(raw, dnsRetryDelay)
 		return
 	}
+	m.apply(raw, validated)
+}
 
+// retry health-checks raw again, waiting longer each time, until a server
+// answers, a different candidate list is reported or the monitor stops. A
+// network that has just come up often fails the first check, and on Android
+// and iOS nothing reports the same servers again.
+func (m *SystemDNSMonitor) retry(raw []string, delay time.Duration) {
+	for {
+		select {
+		case <-m.stopCh:
+			return
+		case <-time.After(delay):
+		}
+		m.mu.RLock()
+		replaced := !dnsSlicesEqual(m.lastRaw, raw)
+		m.mu.RUnlock()
+		if replaced {
+			return
+		}
+		if validated := filterUnreachable(raw); len(validated) > 0 {
+			m.apply(raw, validated)
+			return
+		}
+		delay = min(2*delay, defaultPollInterval)
+	}
+}
+
+// apply makes validated, the servers of raw that answered, the current list,
+// unless a different candidate list was reported in the meantime.
+func (m *SystemDNSMonitor) apply(raw, validated []string) {
 	m.mu.Lock()
+	if !dnsSlicesEqual(m.lastRaw, raw) {
+		m.mu.Unlock()
+		return
+	}
 	changed := !dnsSlicesEqual(m.current, validated)
 	if changed {
 		m.current = validated

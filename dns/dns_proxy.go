@@ -64,6 +64,10 @@ type DNSProxy struct {
 	localDNS []string
 	matchMu  sync.RWMutex
 
+	// exitNodeActive reports whether an exit node carries all traffic, see
+	// SetExitNodeCheck. Guarded by matchMu.
+	exitNodeActive func() bool
+
 	// Tunnel DNS fields - for sending queries over WireGuard
 	tunnelIP          netip.Addr   // WireGuard interface IP (source for tunneled queries)
 	tunnelStack       *stack.Stack // Separate netstack for outbound tunnel queries
@@ -1085,8 +1089,34 @@ func (p *DNSProxy) routeTarget(route matchRoute) (servers []string, tunnel bool)
 	tunnel = p.tunnelDNS
 	if route.tunnel != nil {
 		tunnel = *route.tunnel
+	} else if tunnel && p.hostDNSOutsideTunnel(servers) {
+		tunnel = false
 	}
 	return servers, tunnel
+}
+
+// hostDNSOutsideTunnel reports whether servers are the host network's own DNS
+// servers (the upstream when none is configured) while no exit node carries
+// all traffic. Through the tunnel such servers would only time out, so they
+// are queried over the host's network even when tunnelDNS is on.
+func (p *DNSProxy) hostDNSOutsideTunnel(servers []string) bool {
+	p.matchMu.RLock()
+	localDNS, exitNodeActive := p.localDNS, p.exitNodeActive
+	p.matchMu.RUnlock()
+	for _, server := range servers {
+		if !slices.Contains(localDNS, server) {
+			return false
+		}
+	}
+	return len(servers) > 0 && (exitNodeActive == nil || !exitNodeActive())
+}
+
+// SetExitNodeCheck sets how the proxy learns whether an exit node carries
+// all traffic, see hostDNSOutsideTunnel.
+func (p *DNSProxy) SetExitNodeCheck(check func() bool) {
+	p.matchMu.Lock()
+	p.exitNodeActive = check
+	p.matchMu.Unlock()
 }
 
 // getLocalDNS returns the currently configured local (system) DNS servers.

@@ -244,6 +244,9 @@ func (o *Olm) handleConnect(msg websocket.WSMessage) {
 		PublicDNS:                         o.tunnelConfig.PublicDNS,
 		DisableRoutesAndAliasesOnExitNode: o.tunnelConfig.DisableRoutesAndAliasesOnExitNode,
 	})
+	if o.dnsProxy != nil {
+		o.dnsProxy.SetExitNodeCheck(o.peerManager.ExitNodeOrGatewayActive)
+	}
 
 	for i := range wgData.Sites {
 		site := wgData.Sites[i]

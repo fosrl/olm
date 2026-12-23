@@ -854,6 +854,14 @@ func (pm *PeerManager) removeDNSRecordForSite(alias string, address net.IP, site
 	pm.dnsProxy.RemoveDNSRecordForSite(alias, address, siteId)
 }
 
+// ExitNodeOrGatewayActive reports whether an exit node or gateway mode
+// currently carries all traffic, see exitNodeOrGatewayActiveLocked.
+func (pm *PeerManager) ExitNodeOrGatewayActive() bool {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	return pm.exitNodeOrGatewayActiveLocked()
+}
+
 // exitNodeOrGatewayActiveLocked reports whether either "exit node" signal is
 // currently active - the ExitNodeConfig WireGuard peer (SetExitNode) or
 // gateway/full-tunnel mode (SetGateway), which is what client apps and the
