@@ -24,6 +24,7 @@ import (
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/network"
 	"github.com/fosrl/newt/util"
+	"github.com/fosrl/olm/aigov"
 	"github.com/fosrl/olm/api"
 	"github.com/fosrl/olm/blockpage"
 	olmDevice "github.com/fosrl/olm/device"
@@ -79,6 +80,13 @@ type Olm struct {
 	blockPageServer  *blockpage.Server
 	blockPageProxy   *dns.DNSProxy
 	blockPageLastErr string
+	// aiPolicy is the latest AI governance policy (nil when none) and
+	// aiHandler the proxy that enforces it, created on first use and kept
+	// for the life of the Olm. Guarded by aiMu.
+	aiMu        sync.Mutex
+	aiPolicy    *aigov.Policy
+	aiHandler   *aigov.Handler
+	aiLogEvents bool
 	// pendingSystemDNS holds a SetSystemDNS report received before dnsMonitor exists
 	// (e.g. Android/iOS push a value while the tunnel is still starting up), so it
 	// isn't silently dropped. Drained into dnsMonitor as soon as StartTunnel creates it.
@@ -332,6 +340,14 @@ func Init(ctx context.Context, config OlmConfig) (*Olm, error) {
 	apiServer.SetAgent(config.Agent)
 
 	config.OlmVersion = resolveOlmVersion(config)
+
+	ua := "olm"
+	if v := config.OlmVersion; v != "" {
+		ua += "/" + v
+	} else if config.Version != "" {
+		ua += "/" + config.Version
+	}
+	websocket.SetUserAgent(ua)
 
 	newOlm := &Olm{
 		logFile:                logFile,
@@ -741,6 +757,10 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 	// again whenever the user's effective blocklist changes.
 	o.websocket.RegisterHandler("olm/dns/blocklist", o.handleDNSBlocklist)
 
+	// Handler for the AI apps the user's roles block or regulate, sent after
+	// registration and whenever that changes.
+	o.websocket.RegisterHandler("olm/ai/policy", o.handleAIPolicy)
+
 	o.websocket.RegisterHandler("olm/ping/exitNodes", func(msg websocket.WSMessage) {
 		logger.Debug("Received exit node ping request")
 
@@ -1100,6 +1120,7 @@ func (o *Olm) Close() {
 	o.stopBlockPage()
 	o.apiServer.SetDNSBlockedProvider(nil)
 	o.clearDNSBlocklist()
+	o.clearAIGovernance()
 
 	// Close MiddleDevice first - this closes the TUN and signals the closed channel
 	// This unblocks the pump goroutine and allows WireGuard's TUN reader to exit
@@ -1218,6 +1239,35 @@ func (o *Olm) GetStatus() api.StatusResponse {
 
 func (o *Olm) SwitchOrg(orgID string) error {
 	logger.Info("Processing org switch request to orgId: %s", orgID)
+
+	// When the host app owns the TUN device (Apple, Android), StopTunnel
+	// closes the descriptor olm was given, so starting again from startConfig
+	// would reuse a stale number and the tunnel would never come up in the
+	// new org. Restart through the host instead, the same way as olm/restart:
+	// it supplies a fresh descriptor and starts from RestartTunnelConfig,
+	// which reads the org ID set here.
+	if o.startConfig.FileDescriptorTun != 0 {
+		if o.olmConfig.OnRestart == nil {
+			return fmt.Errorf("switching organizations while connected is not supported by this app: disconnect and connect again")
+		}
+		o.startConfig.OrgID = orgID
+		o.tunnelConfig.OrgID = orgID
+		o.apiServer.SetOrgID(orgID)
+		if !o.tunnelRunning {
+			return nil
+		}
+		// Cleared once the tunnel registers again (or is terminated).
+		o.apiServer.SetRestarting(true)
+		go o.olmConfig.OnRestart()
+		return nil
+	}
+
+	// Report the switch as a restart so UIs polling /status show the tunnel
+	// registering again instead of counting it as a lost connection.
+	if o.tunnelRunning {
+		o.apiServer.SetRestarting(true)
+	}
+
 	// stop the tunnel
 	if err := o.StopTunnel(); err != nil {
 		return fmt.Errorf("failed to stop existing tunnel: %w", err)
