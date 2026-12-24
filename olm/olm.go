@@ -726,6 +726,7 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 	o.websocket.RegisterHandler("olm/wg/peer/relay", o.handleWgPeerRelay)
 	o.websocket.RegisterHandler("olm/wg/peer/unrelay", o.handleWgPeerUnrelay)
 	o.websocket.RegisterHandler("olm/wg/peer/punch", o.handleWgPeerPunch)
+	o.websocket.RegisterHandler("olm/wg/peer/local-endpoints", o.handleWgPeerLocalEndpoints)
 	o.websocket.RegisterHandler("olm/wg/peer/local", o.handleWgPeerLocal)
 	o.websocket.RegisterHandler("olm/wg/peer/unlocal", o.handleWgPeerUnlocal)
 

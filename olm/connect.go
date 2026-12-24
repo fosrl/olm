@@ -260,7 +260,11 @@ func (o *Olm) handleConnect(msg websocket.WSMessage) {
 		DisableRoutesAndAliasesOnExitNode: o.tunnelConfig.DisableRoutesAndAliasesOnExitNode,
 	})
 
-	o.peerManager.GetPeerMonitor().SetDirectUpgradeDisabled(!o.tunnelConfig.Holepunch)
+	peerMonitor := o.peerManager.GetPeerMonitor()
+	peerMonitor.SetDirectUpgradeDisabled(!o.tunnelConfig.Holepunch)
+	if o.holePunchManager != nil {
+		peerMonitor.SetIPv6EndpointSource(o.holePunchManager.PublicIPv6Endpoint)
+	}
 
 	for i := range wgData.Sites {
 		site := wgData.Sites[i]

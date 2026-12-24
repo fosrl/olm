@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -74,6 +75,10 @@ type PeerMonitor struct {
 	// Moving relayed sites back to a direct connection (see direct_upgrade.go)
 	directUpgrades        map[int]*directUpgrade
 	directUpgradeDisabled bool
+	upgradeWake           chan struct{}
+	ipv6EndpointSource    func(ctx context.Context) (netip.AddrPort, bool)
+	ownIPv6               netip.AddrPort // public IPv6 endpoint of this client, if it has one
+	ownIPv6At             time.Time      // when ownIPv6 was looked up
 
 	// Local endpoint testing fields. Local endpoints are ip:port addresses on the
 	// site host's local network interfaces (ordered best-to-worst by the server).
@@ -160,6 +165,7 @@ func NewPeerMonitor(wsClient *websocket.Client, middleDev *middleDevice.MiddleDe
 		holepunchMaxAttempts: 3, // Trigger relay after 3 consecutive failures
 		holepunchFailures:    make(map[int]int),
 		directUpgrades:       make(map[int]*directUpgrade),
+		upgradeWake:          make(chan struct{}, 1),
 		localEndpoints:       make(map[int][]string),
 		localActiveEndpoint:  make(map[int]string),
 		localFailures:        make(map[int]int),
@@ -304,6 +310,9 @@ func (pm *PeerMonitor) AddPeer(siteID int, endpoint string, holepunchEndpoint st
 	pm.localEndpoints[siteID] = localEndpoints
 	pm.localActiveEndpoint[siteID] = ""
 	pm.localFailures[siteID] = 0
+	if len(publicIPv6Endpoints(localEndpoints)) > 0 {
+		pm.wakeDirectUpgrades()
+	}
 
 	if pm.running {
 		if err := client.StartMonitor(func(status ConnectionStatus) {
@@ -334,7 +343,20 @@ func (pm *PeerMonitor) UpdateHolepunchEndpoint(siteID int, endpoint string) {
 func (pm *PeerMonitor) UpdateLocalEndpoints(siteID int, localEndpoints []string) {
 	pm.mutex.Lock()
 	defer pm.mutex.Unlock()
+	before := publicIPv6Endpoints(pm.localEndpoints[siteID])
 	pm.localEndpoints[siteID] = localEndpoints
+	if after := publicIPv6Endpoints(localEndpoints); len(after) > 0 && !slices.Equal(before, after) {
+		// Earlier failures say nothing about the site's new addresses
+		pm.upgradeLocked(siteID).nextPunch = time.Time{}
+		pm.wakeDirectUpgrades()
+	}
+	if active := pm.localActiveEndpoint[siteID]; active != "" && !slices.Contains(localEndpoints, active) {
+		// The site has probably left it, so check it now rather than at the backed-off interval
+		select {
+		case pm.holepunchUpdateChan <- struct{}{}:
+		default:
+		}
+	}
 	logger.Debug("Updated local endpoints for site %d: %v", siteID, localEndpoints)
 }
 
@@ -663,6 +685,12 @@ func (pm *PeerMonitor) sendRelay(siteID int) error {
 // RequestRelay is a public method to request relay for a peer.
 // This is used when rapid initial testing determines holepunch is not viable.
 func (pm *PeerMonitor) RequestRelay(siteID int) error {
+	pm.mutex.Lock()
+	local := pm.localActiveEndpoint[siteID]
+	pm.mutex.Unlock()
+	if local != "" {
+		return nil // a local or IPv6 endpoint became active while the test ran
+	}
 	return pm.sendRelay(siteID)
 }
 
@@ -978,7 +1006,8 @@ func (pm *PeerMonitor) checkLocalEndpoints() bool {
 				go pm.rapidTestOnLocalFallback(siteID, publicEndpoint, remainingLocal)
 				return true
 			}
-			return false
+			// Test again at the minimum interval to find out quickly whether it is gone
+			return failureCount == 1
 		}
 
 		// Not currently using a local endpoint - probe candidates in order.
