@@ -374,12 +374,17 @@ func endpointHost(hostport string) string {
 // resolveActiveEndpointIPsLocked resolves the endpoint peer is currently
 // using (per its own Endpoint/RelayEndpoint fields and the peer monitor's
 // relayed flag) to the addresses needing bypass routes (see
-// resolveEndpointIPsLocked). Returns nothing for an active local endpoint -
-// on-link traffic never traverses the OS default route, so it needs no bypass
-// route. Must be called with pm.mu held.
+// resolveEndpointIPsLocked). Returns nothing for an active local endpoint on a
+// private network - on-link traffic never traverses the OS default route, so
+// it needs no bypass route. A site's public IPv6 or port mapped address does.
+// Must be called with pm.mu held.
 func (pm *PeerManager) resolveActiveEndpointIPsLocked(peer SiteConfig) []string {
 	if peer.ActiveLocalEndpoint != "" {
-		return nil
+		ap, err := netip.ParseAddrPort(peer.ActiveLocalEndpoint)
+		if err != nil || !util.IsPublicIPv4(ap.Addr()) && !util.IsPublicIPv6(ap.Addr()) {
+			return nil
+		}
+		return []string{ap.Addr().String()}
 	}
 	endpoint := peer.Endpoint
 	if pm.peerMonitor != nil && pm.peerMonitor.IsPeerRelayed(peer.SiteId) && peer.RelayEndpoint != "" {
@@ -2156,7 +2161,8 @@ endpoint=%s`, publicKeyHex, endpoint)
 
 // ProbePunchedPeers is called when the server has just told the given sites to hole punch
 // this client, with each site's current public endpoint. It records the endpoints of the
-// relayed ones and tests them in the background; the WireGuard peers stay on the relay.
+// relayed ones and tests them in the background, along with the IPv6 endpoints of all of them.
+// The WireGuard peers stay on the connection they have until a test succeeds.
 func (pm *PeerManager) ProbePunchedPeers(endpoints map[int]string) {
 	pm.mu.Lock()
 	peerMonitor := pm.peerMonitor
@@ -2164,20 +2170,24 @@ func (pm *PeerManager) ProbePunchedPeers(endpoints map[int]string) {
 		pm.mu.Unlock()
 		return
 	}
-	relayed := make(map[int]string, len(endpoints))
+	probe := make(map[int]string, len(endpoints))
 	for siteId, endpoint := range endpoints {
 		peer, exists := pm.peers[siteId]
-		if !exists || endpoint == "" || peer.ActiveLocalEndpoint != "" || !peerMonitor.IsPeerRelayed(siteId) {
+		if !exists || peer.ActiveLocalEndpoint != "" {
+			continue
+		}
+		if endpoint == "" || !peerMonitor.IsPeerRelayed(siteId) {
+			probe[siteId] = "" // only over IPv6
 			continue
 		}
 		peer.Endpoint = endpoint
 		pm.peers[siteId] = peer
 		peerMonitor.UpdateHolepunchEndpoint(siteId, endpoint)
-		relayed[siteId] = endpoint
+		probe[siteId] = endpoint
 	}
 	pm.mu.Unlock()
 
-	go peerMonitor.ProbePunchedSites(relayed)
+	go peerMonitor.ProbePunchedSites(probe)
 }
 
 // LocalPeer switches a peer to a local network endpoint discovered by the peer monitor.
@@ -2188,8 +2198,7 @@ func (pm *PeerManager) LocalPeer(siteId int, localEndpoint string) {
 	pm.mu.Lock()
 	peer, exists := pm.peers[siteId]
 	if exists {
-		peer.ActiveLocalEndpoint = localEndpoint
-		pm.peers[siteId] = peer
+		pm.setActiveLocalEndpointLocked(peer, localEndpoint)
 	}
 	pm.mu.Unlock()
 
@@ -2221,6 +2230,34 @@ endpoint=%s`, publicKeyHex, localEndpoint)
 	logger.Info("Switched peer %d to local connection at %s", siteId, localEndpoint)
 }
 
+// setActiveLocalEndpointLocked records the local endpoint peer uses from now on ("" for none)
+// and moves its gateway bypass routes along. Must be called with pm.mu held.
+func (pm *PeerManager) setActiveLocalEndpointLocked(peer SiteConfig, localEndpoint string) {
+	updated := peer
+	updated.ActiveLocalEndpoint = localEndpoint
+	if pm.gatewayActive {
+		pm.moveExcludedEndpointsLocked(pm.resolveActiveEndpointIPsLocked(peer), pm.resolveActiveEndpointIPsLocked(updated))
+	}
+	pm.peers[peer.SiteId] = updated
+}
+
+// UpdateLocalEndpoints replaces the local endpoints a site can be tried at, leaving the
+// connection in use alone.
+func (pm *PeerManager) UpdateLocalEndpoints(siteId int, localEndpoints []string) error {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	peer, exists := pm.peers[siteId]
+	if !exists {
+		return fmt.Errorf("peer with site ID %d not found", siteId)
+	}
+	peer.LocalEndpoints = localEndpoints
+	pm.peers[siteId] = peer
+	if pm.peerMonitor != nil {
+		pm.peerMonitor.UpdateLocalEndpoints(siteId, localEndpoints)
+	}
+	return nil
+}
+
 // UnLocalPeer switches a peer away from its active local endpoint back to the public
 // endpoint, resuming the normal public/relay monitoring logic from scratch (which will
 // re-trigger relay on its own if the public endpoint also turns out to be unreachable).
@@ -2229,8 +2266,7 @@ func (pm *PeerManager) UnLocalPeer(siteId int) {
 	peer, exists := pm.peers[siteId]
 	publicDNS := pm.publicDNS
 	if exists {
-		peer.ActiveLocalEndpoint = ""
-		pm.peers[siteId] = peer
+		pm.setActiveLocalEndpointLocked(peer, "")
 	}
 	pm.mu.Unlock()
 

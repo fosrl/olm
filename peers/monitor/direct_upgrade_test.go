@@ -1,6 +1,8 @@
 package monitor
 
 import (
+	"context"
+	"net/netip"
 	"slices"
 	"testing"
 	"time"
@@ -87,6 +89,7 @@ func TestNewSiteEndpointEndsHold(t *testing.T) {
 func TestTakeDuePunches(t *testing.T) {
 	pm := newTestPeerMonitor(t)
 	pm.running = true
+	pm.monitors = map[int]*Client{1: nil, 2: nil, 3: nil}
 	pm.relayedPeers = map[int]bool{1: true, 2: false, 3: true}
 	pm.localActiveEndpoint[3] = "192.168.1.2:51820"
 
@@ -136,5 +139,90 @@ func TestProbePunchedSitesRequestsUnrelayOnce(t *testing.T) {
 	}
 	if got := pending(pm.relayBatch); len(got) != 0 {
 		t.Errorf("pending relay requests = %v, want the older one replaced", got)
+	}
+}
+
+const siteIPv6 = "[2606:4700::1]:1000"
+
+func TestSitesWithIPv6ArePunchedWithoutBeingRelayed(t *testing.T) {
+	pm := newTestPeerMonitor(t)
+	pm.running = true
+	pm.monitors = map[int]*Client{1: nil, 2: nil, 3: nil}
+	pm.localEndpoints = map[int][]string{1: {"192.168.1.2:1000", siteIPv6}, 2: {"192.168.1.3:1000", "[fd00::1]:1000"}, 3: {siteIPv6}}
+	pm.localActiveEndpoint[3] = siteIPv6
+
+	if got := pm.takeDuePunches(start); len(got) != 0 {
+		t.Fatalf("due = %v without an IPv6 endpoint of our own, want none", got)
+	}
+
+	own := netip.MustParseAddrPort("[2606:4700::9]:2000")
+	lookups := 0
+	pm.SetIPv6EndpointSource(func(context.Context) (netip.AddrPort, bool) { lookups++; return own, true })
+	pm.refreshOwnIPv6(context.Background(), start)
+	if got := pm.takeDuePunches(start); !slices.Equal(got, []int{1}) {
+		t.Fatalf("due = %v, want only the site with public IPv6 that isn't using it yet", got)
+	}
+
+	// The endpoint is looked up again only once it is old, and the backoff is kept if it
+	// is still the same.
+	pm.refreshOwnIPv6(context.Background(), start.Add(ownIPv6TTL-time.Second))
+	pm.refreshOwnIPv6(context.Background(), start.Add(ownIPv6TTL))
+	if lookups != 2 {
+		t.Fatalf("looked up our endpoint %d times, want 2", lookups)
+	}
+	nextPunch := pm.directUpgrades[1].nextPunch
+	if !nextPunch.After(start) {
+		t.Fatal("no wait before the next punch")
+	}
+
+	// New addresses at either end are tried right away.
+	own = netip.MustParseAddrPort("[2606:4700::a]:2000")
+	pm.refreshOwnIPv6(context.Background(), start.Add(3*ownIPv6TTL))
+	if got := pm.takeDuePunches(start.Add(3 * ownIPv6TTL)); !slices.Equal(got, []int{1}) {
+		t.Fatalf("due = %v after our endpoint changed, want site 1", got)
+	}
+	pm.UpdateLocalEndpoints(1, []string{"[2606:4700::2]:1000"})
+	if got := pm.takeDuePunches(start.Add(3 * ownIPv6TTL)); !slices.Equal(got, []int{1}) {
+		t.Fatalf("due = %v after the site's address changed, want site 1", got)
+	}
+}
+
+func TestIPv6EndpointIsNotLookedUpWithoutUse(t *testing.T) {
+	pm := newTestPeerMonitor(t)
+	pm.running = true
+	pm.monitors = map[int]*Client{1: nil}
+	pm.localEndpoints = map[int][]string{1: {"192.168.1.2:1000"}}
+	pm.SetIPv6EndpointSource(func(context.Context) (netip.AddrPort, bool) {
+		t.Error("looked up our IPv6 endpoint though no site has one")
+		return netip.AddrPort{}, false
+	})
+	pm.refreshOwnIPv6(context.Background(), start)
+
+	pm.localEndpoints[1] = []string{siteIPv6}
+	pm.SetDirectUpgradeDisabled(true)
+	pm.refreshOwnIPv6(context.Background(), start)
+}
+
+func TestSwitchToIPv6DropsPendingRelay(t *testing.T) {
+	pm := newTestPeerMonitor(t)
+	pm.running = true
+	pm.wsClient = &websocket.Client{}
+	pm.monitors = map[int]*Client{1: nil}
+	t.Cleanup(func() { pm.relayBatch.close(); pm.localBatch.close() })
+	var switched []string
+	pm.SetLocalConnectionCallbacks(func(_ int, endpoint string) { switched = append(switched, endpoint) }, func(int) {})
+	_ = pm.RequestRelay(1)
+
+	pm.switchToIPv6(1, siteIPv6, time.Millisecond)
+	pm.switchToIPv6(1, "[2606:4700::2]:1000", time.Millisecond)
+	_ = pm.RequestRelay(1)
+
+	if !slices.Equal(switched, []string{siteIPv6}) {
+		t.Errorf("switched to %v, want only the first endpoint", switched)
+	}
+	pm.relayBatch.mu.Lock()
+	defer pm.relayBatch.mu.Unlock()
+	if len(pm.relayBatch.items) != 0 {
+		t.Errorf("%d relay requests pending after switching to IPv6", len(pm.relayBatch.items))
 	}
 }
