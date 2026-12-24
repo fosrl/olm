@@ -1,0 +1,140 @@
+package monitor
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/fosrl/olm/websocket"
+)
+
+var start = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func TestDirectUpgradePunchDelayDoublesUpToMax(t *testing.T) {
+	var u directUpgrade
+	u.relayed(start)
+	now := start
+	for _, want := range []time.Duration{30, 60, 120, 240, 300, 300} {
+		want *= time.Second
+		if wait := u.nextPunch.Sub(now); wait < want || wait > want+want/5 {
+			t.Fatalf("next punch in %v, want %v plus up to 20%%", wait, want)
+		}
+		now = u.nextPunch
+		u.punched(now)
+	}
+}
+
+func TestDirectUpgradeNeedsConsecutiveSuccesses(t *testing.T) {
+	var u directUpgrade
+	u.relayed(start)
+	var got []bool
+	for _, success := range []bool{true, true, false, true, true, true} {
+		got = append(got, u.probed(start, success))
+	}
+	if want := []bool{false, false, false, false, false, true}; !slices.Equal(got, want) {
+		t.Fatalf("probed = %v, want %v", got, want)
+	}
+}
+
+func TestDirectUpgradeHoldsAfterShortDirectConnection(t *testing.T) {
+	var u directUpgrade
+	u.relayed(start)
+	u.directAt = start
+	failedAt := start.Add(10 * time.Second)
+	u.relayed(failedAt)
+
+	for i := 0; i < 5; i++ {
+		if u.probed(failedAt.Add(59*time.Second), true) {
+			t.Fatal("switched to direct again while on hold")
+		}
+	}
+	if !u.probed(failedAt.Add(time.Minute), true) {
+		t.Fatal("still on hold after the doubled delay")
+	}
+
+	// A network change ends the hold: the old failure says nothing about the new network.
+	u.relayed(failedAt)
+	u.networkChanged(failedAt)
+	if u.probed(failedAt, true); !u.holdUntil.IsZero() {
+		t.Fatal("still on hold after a network change")
+	}
+
+	// One that lasted is not a flap.
+	u.directAt = start
+	u.relayed(start.Add(time.Hour))
+	if !u.holdUntil.IsZero() || u.delay != directUpgradeMinDelay {
+		t.Fatalf("holdUntil=%v delay=%v after a lasting direct connection", u.holdUntil, u.delay)
+	}
+}
+
+func TestNewSiteEndpointEndsHold(t *testing.T) {
+	pm := newTestPeerMonitor(t)
+	pm.holepunchEndpoints[1] = "192.0.2.1:1000"
+	pm.MarkPeerRelayed(1, true)
+	pm.MarkPeerRelayed(1, false)
+	pm.MarkPeerRelayed(1, true)
+
+	pm.UpdateHolepunchEndpoint(1, "192.0.2.1:1000")
+	if pm.directUpgrades[1].holdUntil.IsZero() {
+		t.Fatal("not on hold after a short direct connection")
+	}
+	pm.UpdateHolepunchEndpoint(1, "192.0.2.2:1000")
+	if !pm.directUpgrades[1].holdUntil.IsZero() {
+		t.Fatal("still on hold after the site moved")
+	}
+}
+
+func TestTakeDuePunches(t *testing.T) {
+	pm := newTestPeerMonitor(t)
+	pm.running = true
+	pm.relayedPeers = map[int]bool{1: true, 2: false, 3: true}
+	pm.localActiveEndpoint[3] = "192.168.1.2:51820"
+
+	if got := pm.takeDuePunches(start); !slices.Equal(got, []int{1}) {
+		t.Fatalf("due = %v, want only the relayed site without a local connection", got)
+	}
+	if got := pm.takeDuePunches(start.Add(time.Second)); len(got) != 0 {
+		t.Fatalf("due = %v right after a punch, want none", got)
+	}
+
+	later := start.Add(time.Hour)
+	pm.SetPeerHolepunchInterval(10*time.Minute, 10*time.Minute)
+	if got := pm.takeDuePunches(later); len(got) != 0 {
+		t.Fatalf("due = %v in low power mode, want none", got)
+	}
+	pm.ResetPeerHolepunchInterval()
+	pm.SetDirectUpgradeDisabled(true)
+	if got := pm.takeDuePunches(later); len(got) != 0 {
+		t.Fatalf("due = %v with hole punching disabled, want none", got)
+	}
+}
+
+func TestProbePunchedSitesRequestsUnrelayOnce(t *testing.T) {
+	pm := newTestPeerMonitor(t)
+	pm.running = true
+	// Queues requests without sending them: the client was never connected
+	pm.wsClient = &websocket.Client{}
+	t.Cleanup(func() { pm.relayBatch.close(); pm.unrelayBatch.close() })
+	reachable := startReachableEndpoint(t)
+	pm.MarkPeerRelayed(1, true)
+	pm.MarkPeerRelayed(2, true)
+	_ = pm.sendRelay(1)
+
+	pm.ProbePunchedSites(map[int]string{1: reachable, 2: startUnreachableEndpoint(t), 3: reachable})
+	pm.ProbePunchedSites(map[int]string{1: reachable})
+
+	pending := func(b *batchSender) (sites []int) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		for _, item := range b.items {
+			sites = append(sites, item.siteID)
+		}
+		return sites
+	}
+	if got := pending(pm.unrelayBatch); !slices.Equal(got, []int{1}) {
+		t.Errorf("pending unrelay requests = %v, want one for site 1", got)
+	}
+	if got := pending(pm.relayBatch); len(got) != 0 {
+		t.Errorf("pending relay requests = %v, want the older one replaced", got)
+	}
+}

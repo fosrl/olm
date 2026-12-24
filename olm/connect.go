@@ -260,6 +260,8 @@ func (o *Olm) handleConnect(msg websocket.WSMessage) {
 		DisableRoutesAndAliasesOnExitNode: o.tunnelConfig.DisableRoutesAndAliasesOnExitNode,
 	})
 
+	o.peerManager.GetPeerMonitor().SetDirectUpgradeDisabled(!o.tunnelConfig.Holepunch)
+
 	for i := range wgData.Sites {
 		site := wgData.Sites[i]
 

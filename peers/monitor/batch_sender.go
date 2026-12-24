@@ -118,6 +118,20 @@ func (b *batchSender) add(siteID int, endpoint string) string {
 	return chainId
 }
 
+// addOnce is add for a siteID that may already be pending: then nothing is queued, and it
+// returns the pending item's chainId and false.
+func (b *batchSender) addOnce(siteID int) (chainId string, added bool) {
+	b.mu.Lock()
+	for chainId, item := range b.items {
+		if item.siteID == siteID {
+			b.mu.Unlock()
+			return chainId, false
+		}
+	}
+	b.mu.Unlock()
+	return b.add(siteID, ""), true
+}
+
 // cancel removes chainId from the pending set, e.g. once the server has acknowledged it.
 // Returns true if it was pending.
 func (b *batchSender) cancel(chainId string) bool {

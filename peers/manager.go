@@ -1873,7 +1873,7 @@ func (pm *PeerManager) RelayPeer(siteId int, relayEndpoint string, relayPort uin
 		return
 	}
 	if relayPort == 0 {
-		relayPort = 21820 // fall back to 21820 for backward compatibility
+		relayPort = defaultRelayPort
 	}
 	// A repeated reply (the request was sent again before the first reply
 	// was read) would otherwise reconfigure the peer to the endpoint it is
@@ -2152,6 +2152,32 @@ endpoint=%s`, publicKeyHex, endpoint)
 
 	logger.Info("Switched peer %d back to direct connection at %s", siteId, endpoint)
 	return nil
+}
+
+// ProbePunchedPeers is called when the server has just told the given sites to hole punch
+// this client, with each site's current public endpoint. It records the endpoints of the
+// relayed ones and tests them in the background; the WireGuard peers stay on the relay.
+func (pm *PeerManager) ProbePunchedPeers(endpoints map[int]string) {
+	pm.mu.Lock()
+	peerMonitor := pm.peerMonitor
+	if peerMonitor == nil {
+		pm.mu.Unlock()
+		return
+	}
+	relayed := make(map[int]string, len(endpoints))
+	for siteId, endpoint := range endpoints {
+		peer, exists := pm.peers[siteId]
+		if !exists || endpoint == "" || peer.ActiveLocalEndpoint != "" || !peerMonitor.IsPeerRelayed(siteId) {
+			continue
+		}
+		peer.Endpoint = endpoint
+		pm.peers[siteId] = peer
+		peerMonitor.UpdateHolepunchEndpoint(siteId, endpoint)
+		relayed[siteId] = endpoint
+	}
+	pm.mu.Unlock()
+
+	go peerMonitor.ProbePunchedSites(relayed)
 }
 
 // LocalPeer switches a peer to a local network endpoint discovered by the peer monitor.

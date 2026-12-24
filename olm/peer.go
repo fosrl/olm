@@ -381,6 +381,40 @@ func (o *Olm) handleWgPeerUnrelay(msg websocket.WSMessage) {
 	}
 }
 
+// handleWgPeerPunch handles the server telling both ends of relayed connections to hole
+// punch each other, to find out if they can connect directly.
+func (o *Olm) handleWgPeerPunch(msg websocket.WSMessage) {
+	logger.Debug("Received punch-peer message: %v", msg.Data)
+
+	pm := o.getPeerManager()
+	if pm == nil {
+		logger.Debug("Ignoring punch message: peerManager is nil (shutdown in progress)")
+		return
+	}
+
+	jsonData, err := json.Marshal(msg.Data)
+	if err != nil {
+		logger.Error("Error marshaling data: %v", err)
+		return
+	}
+
+	var punchData peers.UnRelayPeerData // same siteIds and endpoints arrays
+	if err := json.Unmarshal(jsonData, &punchData); err != nil {
+		logger.Error("Error unmarshaling punch data: %v", err)
+		return
+	}
+	if len(punchData.SiteIds) != len(punchData.Endpoints) {
+		logger.Error("Punch message has %d sites but %d endpoints", len(punchData.SiteIds), len(punchData.Endpoints))
+		return
+	}
+
+	endpoints := make(map[int]string, len(punchData.SiteIds))
+	for i, siteId := range punchData.SiteIds {
+		endpoints[siteId] = punchData.Endpoints[i]
+	}
+	pm.ProbePunchedPeers(endpoints)
+}
+
 // handleWgPeerLocal handles the server's acknowledgement of an "olm/wg/local" message.
 // olm already switched the peer to the local endpoint before sending that message (it
 // doesn't wait for permission, unlike relay), so all this needs to do is stop the retry

@@ -71,6 +71,10 @@ type PeerMonitor struct {
 	holepunchMaxAttempts int          // max consecutive failures before triggering relay
 	holepunchFailures    map[int]int  // siteID -> consecutive failure count
 
+	// Moving relayed sites back to a direct connection (see direct_upgrade.go)
+	directUpgrades        map[int]*directUpgrade
+	directUpgradeDisabled bool
+
 	// Local endpoint testing fields. Local endpoints are ip:port addresses on the
 	// site host's local network interfaces (ordered best-to-worst by the server).
 	// When one is reachable it takes priority over both the public endpoint and
@@ -155,6 +159,7 @@ func NewPeerMonitor(wsClient *websocket.Client, middleDev *middleDevice.MiddleDe
 		unrelayBatch:         newBatchSender(wsClient, "olm/wg/unrelay"),
 		holepunchMaxAttempts: 3, // Trigger relay after 3 consecutive failures
 		holepunchFailures:    make(map[int]int),
+		directUpgrades:       make(map[int]*directUpgrade),
 		localEndpoints:       make(map[int][]string),
 		localActiveEndpoint:  make(map[int]string),
 		localFailures:        make(map[int]int),
@@ -317,6 +322,10 @@ func (pm *PeerMonitor) UpdateHolepunchEndpoint(siteID int, endpoint string) {
 	// The NAT mapping refresh is handled separately by TriggerHolePunch in olm.go
 	pm.mutex.Lock()
 	defer pm.mutex.Unlock()
+	if pm.holepunchEndpoints[siteID] != endpoint && pm.relayedPeers[siteID] {
+		// The site moved, so earlier failures to connect to it directly don't count
+		pm.upgradeLocked(siteID).networkChanged(time.Now())
+	}
 	pm.holepunchEndpoints[siteID] = endpoint
 	logger.Debug("Updated holepunch endpoint for site %d to %s", siteID, endpoint)
 }
@@ -550,6 +559,7 @@ func (pm *PeerMonitor) RemovePeer(siteID int) {
 	delete(pm.holepunchStatus, siteID)
 	delete(pm.relayedPeers, siteID)
 	delete(pm.holepunchFailures, siteID)
+	delete(pm.directUpgrades, siteID)
 	delete(pm.localEndpoints, siteID)
 	delete(pm.localActiveEndpoint, siteID)
 	delete(pm.localFailures, siteID)
@@ -639,7 +649,12 @@ func (pm *PeerMonitor) sendRelay(siteID int) error {
 		return fmt.Errorf("websocket client is nil")
 	}
 
-	chainId := pm.relayBatch.add(siteID, "")
+	// The latest decision for a site replaces the opposite one
+	pm.unrelayBatch.cancelSite(siteID)
+	chainId, added := pm.relayBatch.addOnce(siteID)
+	if !added {
+		return nil
+	}
 
 	logger.Info("Queued relay message for site %d (chain %s)", siteID, chainId)
 	return nil
@@ -658,7 +673,11 @@ func (pm *PeerMonitor) sendUnRelay(siteID int) error {
 		return fmt.Errorf("websocket client is nil")
 	}
 
-	chainId := pm.unrelayBatch.add(siteID, "")
+	pm.relayBatch.cancelSite(siteID)
+	chainId, added := pm.unrelayBatch.addOnce(siteID)
+	if !added {
+		return nil
+	}
 
 	logger.Info("Queued unrelay message for site %d (chain %s)", siteID, chainId)
 	return nil
@@ -748,10 +767,26 @@ func (pm *PeerMonitor) Stop() {
 func (pm *PeerMonitor) MarkPeerRelayed(siteID int, relayed bool) {
 	pm.mutex.Lock()
 	defer pm.mutex.Unlock()
+	wasRelayed := pm.relayedPeers[siteID]
 	pm.relayedPeers[siteID] = relayed
 	if relayed {
 		// Reset failure count when marked as relayed
 		pm.holepunchFailures[siteID] = 0
+	}
+
+	if relayed && !wasRelayed {
+		pm.upgradeLocked(siteID).relayed(time.Now())
+	} else if !relayed && wasRelayed {
+		pm.upgradeLocked(siteID).directAt = time.Now()
+		// Watch the new direct connection closely, so that one that doesn't hold up
+		// is relayed again within seconds.
+		pm.holepunchFailures[siteID] = 0
+		if pm.holepunchCurrentInterval > pm.holepunchMinInterval {
+			select {
+			case pm.holepunchUpdateChan <- struct{}{}:
+			default:
+			}
+		}
 	}
 }
 
@@ -799,6 +834,7 @@ func (pm *PeerMonitor) startHolepunchMonitor() error {
 	pm.holepunchStopChan = make(chan struct{})
 
 	go pm.runHolepunchMonitor()
+	go pm.runDirectUpgrades(pm.holepunchStopChan)
 
 	logger.Info("Started holepunch connection monitor")
 	return nil
@@ -1088,12 +1124,9 @@ func (pm *PeerMonitor) checkHolepunchEndpoints() bool {
 			if pm.wsClient != nil {
 				pm.sendRelay(siteID)
 			}
-		} else if result.Success && isRelayed {
-			// Holepunch succeeded and we ARE relayed - switch back to direct
-			logger.Info("Holepunch to site %d succeeded while relayed, switching to direct connection", siteID)
-			if pm.wsClient != nil {
-				pm.sendUnRelay(siteID)
-			}
+		} else if isRelayed {
+			// Switches back to direct once enough probes in a row succeed
+			pm.recordRelayedProbe(siteID, result.Success)
 		}
 
 		return statusChanged
