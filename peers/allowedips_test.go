@@ -208,3 +208,34 @@ func TestShouldPushAllowedIPLockedAndOwnershipFilteringWhileSuppressed(t *testin
 		t.Fatalf("expected both claimed CIDRs owned again after restore, got %v", owned)
 	}
 }
+
+// Any update to a relayed peer rewrites its WireGuard endpoint, which has to stay on the
+// relay's port and not fall back to WireGuard's.
+func TestConfigurePeerKeepsRelayPort(t *testing.T) {
+	for _, tc := range []struct {
+		relayEndpoint string
+		relayPort     uint16
+		want          string
+	}{
+		{"192.0.2.1", 21900, "192.0.2.1:21900"},
+		{"192.0.2.1", 0, "192.0.2.1:21820"},
+		{"192.0.2.1:21900", 0, "192.0.2.1:21900"},
+	} {
+		dev, privKey := newTestDevice(t)
+		peerKey, err := wgtypes.GeneratePrivateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := SiteConfig{SiteId: 1, PublicKey: peerKey.PublicKey().String(), Endpoint: "198.51.100.1:51820", ServerIP: "100.90.128.1/24", RelayEndpoint: tc.relayEndpoint, RelayPort: tc.relayPort}
+		if err := ConfigurePeer(dev, cfg, privKey, true, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		got, err := dev.IpcGet()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(got, "endpoint="+tc.want+"\n") {
+			t.Errorf("relay %q port %d: want endpoint %s, got config:\n%s", tc.relayEndpoint, tc.relayPort, tc.want, got)
+		}
+	}
+}

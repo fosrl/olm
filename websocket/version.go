@@ -17,6 +17,9 @@ const minBatchedSiteMessagesVersion = "1.24.0"
 // olm/wg/peer/add message carrying a peers list.
 const minBatchedPeerAddVersion = "1.28.0"
 
+// minPunchVersion is the first pangolin server version that understands olm/wg/punch.
+const minPunchVersion = "1.29.0"
+
 // SupportsBatchedSiteMessages reports whether the server we're connected to is new enough
 // to understand batched relay/unrelay/local/unlocal messages, based on the serverVersion
 // returned in the last token exchange.
@@ -40,6 +43,12 @@ func supportsBatchedSiteMessages(serverVersion string) bool {
 // batched form of olm/wg/server/peer/add (see minBatchedPeerAddVersion).
 func (c *Client) SupportsBatchedPeerAdd() bool {
 	return serverVersionAtLeast(c.ServerVersion(), minBatchedPeerAddVersion)
+}
+
+// SupportsPunch reports whether the server we're connected to can ask a site to hole punch
+// this client (see minPunchVersion).
+func (c *Client) SupportsPunch() bool {
+	return serverVersionAtLeast(c.ServerVersion(), minPunchVersion)
 }
 
 func serverVersionAtLeast(serverVersion, minVersion string) bool {

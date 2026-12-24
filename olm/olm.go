@@ -725,6 +725,7 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 	o.websocket.RegisterHandler("olm/wg/peer/update", o.handleWgPeerUpdate)
 	o.websocket.RegisterHandler("olm/wg/peer/relay", o.handleWgPeerRelay)
 	o.websocket.RegisterHandler("olm/wg/peer/unrelay", o.handleWgPeerUnrelay)
+	o.websocket.RegisterHandler("olm/wg/peer/punch", o.handleWgPeerPunch)
 	o.websocket.RegisterHandler("olm/wg/peer/local", o.handleWgPeerLocal)
 	o.websocket.RegisterHandler("olm/wg/peer/unlocal", o.handleWgPeerUnlocal)
 
@@ -1564,6 +1565,9 @@ func (o *Olm) RebindSocket() error {
 	// to follow the new physical path too.
 	if pm := o.getPeerManager(); pm != nil {
 		pm.ReconcileGatewayBypassRoutes()
+		if peerMonitor := pm.GetPeerMonitor(); peerMonitor != nil {
+			peerMonitor.NetworkChanged()
+		}
 	}
 
 	// The new network may not have the address family the exit node and
