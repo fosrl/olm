@@ -203,6 +203,10 @@ type TunnelConfig struct {
 
 	DisableRelay bool
 
+	// DisableTCPRelay stops olm from reaching exit nodes over TCP port 443
+	// when the network blocks UDP.
+	DisableTCPRelay bool
+
 	// DisableJIT asks the server to send every site in the initial connect
 	// message instead of switching to just-in-time mode, where sites are
 	// connected one at a time as their resources are resolved. The server
