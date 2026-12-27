@@ -243,6 +243,7 @@ func (o *Olm) handleConnect(msg websocket.WSMessage) {
 		APIServer:                         o.apiServer,
 		PublicDNS:                         o.tunnelConfig.PublicDNS,
 		DisableRoutesAndAliasesOnExitNode: o.tunnelConfig.DisableRoutesAndAliasesOnExitNode,
+		DisableRelay:                      o.tunnelConfig.DisableRelay,
 	})
 
 	for i := range wgData.Sites {

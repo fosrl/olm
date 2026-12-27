@@ -68,6 +68,7 @@ type PeerMonitor struct {
 
 	// Relay tracking fields
 	relayedPeers         map[int]bool // siteID -> whether the peer is currently relayed
+	relayDisabled        bool         // never request a relay (--disable-relay)
 	holepunchMaxAttempts int          // max consecutive failures before triggering relay
 	holepunchFailures    map[int]int  // siteID -> consecutive failure count
 
@@ -632,9 +633,19 @@ func (pm *PeerMonitor) handleConnectionStatusChange(siteID int, status Connectio
 	}
 }
 
+// SetRelayDisabled stops the monitor from requesting relays, so peers that can't be reached
+// directly stay disconnected. It must be called before monitoring starts.
+func (pm *PeerMonitor) SetRelayDisabled(disabled bool) {
+	pm.relayDisabled = disabled
+}
+
 // sendRelay queues a relay message for the server, batched with any other relay decisions
 // made in the same short window, with retry keyed by chainId.
 func (pm *PeerMonitor) sendRelay(siteID int) error {
+	if pm.relayDisabled {
+		logger.Info("Relaying is disabled, not requesting a relay for site %d", siteID)
+		return nil
+	}
 	if pm.wsClient == nil {
 		return fmt.Errorf("websocket client is nil")
 	}

@@ -52,6 +52,9 @@ type PeerManagerConfig struct {
 	// gateway's own default-route-equivalent and bypass routes are
 	// unaffected either way.
 	DisableRoutesAndAliasesOnExitNode bool
+	// DisableRelay, when true, never moves a peer to the exit node's relay: a
+	// site that can't be reached directly stays disconnected.
+	DisableRelay bool
 }
 
 type PeerManager struct {
@@ -223,6 +226,7 @@ func NewPeerManager(config PeerManagerConfig) *PeerManager {
 		config.APIServer,
 		config.PublicDNS,
 	)
+	pm.peerMonitor.SetRelayDisabled(config.DisableRelay)
 
 	pm.optimizerTrigger = make(chan struct{}, 1)
 

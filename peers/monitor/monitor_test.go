@@ -2,11 +2,13 @@ package monitor
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/fosrl/newt/bind"
+	"github.com/fosrl/olm/websocket"
 	wgConn "golang.zx2c4.com/wireguard/conn"
 )
 
@@ -125,5 +127,54 @@ func TestRapidTestOnLocalFallbackSwitchesToLocalWinner(t *testing.T) {
 	if len(switchedTo) != 1 || switchedTo[0] != liveLocal {
 		t.Fatalf("local switch callback calls = %q, want [%q] (monitor's active local endpoint: %q)",
 			switchedTo, liveLocal, pm.localActiveEndpoint[siteID])
+	}
+}
+
+// Every path that gives up on a direct connection asks the server for a relay, unless the
+// client was started with relaying disabled.
+func TestRelayRequestedOnlyWhenEnabled(t *testing.T) {
+	const siteID = 1
+
+	paths := map[string]func(pm *PeerMonitor, public string){
+		"holepunch monitor": func(pm *PeerMonitor, _ string) {
+			pm.running = true
+			pm.holepunchTimeout = 50 * time.Millisecond
+			for i := 0; i < pm.holepunchMaxAttempts; i++ {
+				pm.checkHolepunchEndpoints()
+			}
+			pm.running = false
+		},
+		"local fallback test": func(pm *PeerMonitor, public string) {
+			pm.rapidTestOnLocalFallback(siteID, public, nil)
+		},
+		"rapid initial test": func(pm *PeerMonitor, _ string) {
+			_ = pm.RequestRelay(siteID)
+		},
+	}
+
+	for name, run := range paths {
+		for _, disabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/disabled=%v", name, disabled), func(t *testing.T) {
+				pm := newTestPeerMonitor(t)
+				pm.wsClient = &websocket.Client{}
+				pm.relayBatch.send = func(string, interface{}) error { return nil }
+				pm.relayBatch.supportsBatch = func() bool { return true }
+				t.Cleanup(pm.relayBatch.close)
+				pm.SetRelayDisabled(disabled)
+
+				public := startUnreachableEndpoint(t)
+				if err := pm.AddPeer(siteID, "100.90.128.1:21821", public, nil); err != nil {
+					t.Fatalf("AddPeer failed: %v", err)
+				}
+				run(pm, public)
+
+				pm.relayBatch.mu.Lock()
+				requested := len(pm.relayBatch.items) > 0
+				pm.relayBatch.mu.Unlock()
+				if requested == disabled {
+					t.Fatalf("relay requested = %v with relaying disabled = %v", requested, disabled)
+				}
+			})
+		}
 	}
 }
