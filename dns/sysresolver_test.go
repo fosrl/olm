@@ -147,3 +147,85 @@ func TestFilterUnreachable(t *testing.T) {
 		t.Fatalf("filterUnreachable() = %v, want %v", got, want)
 	}
 }
+
+// A network's DNS server may not answer yet right after the switch. The same
+// list has to be checked again on later polls instead of being skipped as
+// unchanged.
+func TestRecoversAfterFailedHealthCheck(t *testing.T) {
+	newUp := false
+	probes := 0
+	stubReachable(t, func(server string) bool {
+		probes++
+		return server == "192.0.2.1:53" || newUp
+	})
+
+	m := NewSystemDNSMonitor(0, nil)
+	m.applyCandidates([]string{"192.0.2.1:53"})
+	m.applyCandidates([]string{"198.51.100.1:53"})
+	newUp = true
+	m.applyCandidates([]string{"198.51.100.1:53"})
+
+	want := []string{"198.51.100.1:53"}
+	if !reflect.DeepEqual(m.Current(), want) {
+		t.Fatalf("Current() = %v, want %v", m.Current(), want)
+	}
+
+	// Once it has passed, an unchanged list is not probed again.
+	before := probes
+	m.applyCandidates([]string{"198.51.100.1:53"})
+	if probes != before {
+		t.Fatal("unchanged list was health-checked again after passing")
+	}
+}
+
+// On Android and iOS the app reports each list once and readSystemDNS returns
+// nothing, so the poll loop has to retry the reported list itself.
+func TestPollRetriesFailedExternalReport(t *testing.T) {
+	newUp := false
+	stubReachable(t, func(server string) bool {
+		return server == "192.0.2.1:53" || newUp
+	})
+
+	m := NewSystemDNSMonitor(0, nil)
+	m.ReportExternal([]string{"192.0.2.1:53"})
+	m.ReportExternal([]string{"198.51.100.1:53"})
+
+	m.poll(nil)
+	if want := []string{"192.0.2.1:53"}; !reflect.DeepEqual(m.Current(), want) {
+		t.Fatalf("Current() = %v, want %v while the new server is down", m.Current(), want)
+	}
+
+	newUp = true
+	m.poll(nil)
+	if want := []string{"198.51.100.1:53"}; !reflect.DeepEqual(m.Current(), want) {
+		t.Fatalf("Current() = %v, want %v", m.Current(), want)
+	}
+}
+
+// A slow health check of an old list must not overwrite a newer one.
+func TestSupersededHealthCheckIsDropped(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	stubReachable(t, func(server string) bool {
+		if server == "192.0.2.1:53" {
+			close(started)
+			<-release
+		}
+		return true
+	})
+
+	m := NewSystemDNSMonitor(0, nil)
+	done := make(chan struct{})
+	go func() {
+		m.applyCandidates([]string{"192.0.2.1:53"})
+		close(done)
+	}()
+	<-started
+	m.applyCandidates([]string{"198.51.100.1:53"})
+	close(release)
+	<-done
+
+	if want := []string{"198.51.100.1:53"}; !reflect.DeepEqual(m.Current(), want) {
+		t.Fatalf("Current() = %v, want %v", m.Current(), want)
+	}
+}

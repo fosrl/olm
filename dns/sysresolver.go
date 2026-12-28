@@ -38,6 +38,7 @@ type SystemDNSMonitor struct {
 	mu         sync.RWMutex
 	current    []string // last health-checked, applied server list
 	lastRaw    []string // last raw (exclude-filtered but unvalidated) candidate list seen
+	failed     []string // last raw list if none of it passed the health check, nil otherwise; retried every poll
 	onChange   func(servers []string)
 	interval   time.Duration
 	stopCh     chan struct{}
@@ -154,9 +155,22 @@ func (m *SystemDNSMonitor) run(ctx context.Context) {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
-			m.applyCandidates(m.readFiltered())
+			m.poll(m.readFiltered())
 		}
 	}
+}
+
+// poll applies the candidates read on a poll tick. When there are none, which
+// is always the case on platforms that push their DNS servers in through
+// ReportExternal, it retries the last list that failed its health check.
+func (m *SystemDNSMonitor) poll(candidates []string) {
+	if len(candidates) == 0 {
+		m.mu.RLock()
+		failed := m.failed
+		m.mu.RUnlock()
+		candidates = m.filterExcluded(failed)
+	}
+	m.applyCandidates(candidates)
 }
 
 // applyCandidates takes an exclude-filtered (but not yet health-checked) list
@@ -170,7 +184,9 @@ func (m *SystemDNSMonitor) run(ctx context.Context) {
 // value is retained rather than clobbered - this is what protects against
 // e.g. a carrier reporting a DNS server (such as T-Mobile's internal ULA
 // DNS64 resolvers) that is technically "the system DNS" but not actually
-// reachable/usable from wherever queries are sent.
+// reachable/usable from wherever queries are sent. The failed list is checked
+// again on the next poll, since the DNS servers of a network that was just
+// joined may not answer yet.
 func (m *SystemDNSMonitor) applyCandidates(raw []string) {
 	if len(raw) == 0 {
 		return
@@ -187,12 +203,27 @@ func (m *SystemDNSMonitor) applyCandidates(raw []string) {
 
 	logger.Debug("System DNS candidates changed, health-checking: %v", raw)
 	validated := filterUnreachable(raw)
-	if len(validated) == 0 {
-		logger.Warn("None of the detected DNS servers answered a health-check query, keeping previous value: %v", raw)
-		return
-	}
 
 	m.mu.Lock()
+	if !dnsSlicesEqual(m.lastRaw, raw) {
+		m.mu.Unlock()
+		logger.Debug("System DNS candidates changed during the health check, dropping result for: %v", raw)
+		return
+	}
+	if len(validated) == 0 {
+		repeated := dnsSlicesEqual(m.failed, raw)
+		m.failed = raw
+		m.lastRaw = nil
+		m.mu.Unlock()
+		// Warn once per list: some networks have DNS servers that never answer.
+		if repeated {
+			logger.Debug("Detected DNS servers still not answering, keeping previous value: %v", raw)
+		} else {
+			logger.Warn("None of the detected DNS servers answered a health-check query, keeping previous value: %v", raw)
+		}
+		return
+	}
+	m.failed = nil
 	changed := !dnsSlicesEqual(m.current, validated)
 	if changed {
 		m.current = validated
