@@ -155,6 +155,10 @@ Returns the current connection status, registration state, and peer information.
 - `connected`: Boolean indicating if connected to Pangolin
 - `registered`: Boolean indicating if registered with the server
 - `terminated`: Boolean indicating if the connection was terminated
+- `error`: Why the server refused or ended the connection. Left out when there is no error
+  - `code`: Error code, e.g. `ORG_ACCESS_POLICY_DEVICE_POSTURE`
+  - `message`: Text to show the user
+  - `checks`: The device posture requirements this device doesn't meet, when that is the reason. Each has `id`, `label`, `status` (`fail`, or `unknown` when the device didn't report it), `message`, and for the OS version `current` and `required`
 - `version`: Olm version string
 - `agent`: Agent identifier
 - `orgId`: Current organization ID

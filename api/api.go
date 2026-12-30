@@ -78,8 +78,21 @@ type PeerStatus struct {
 
 // OlmError holds error information from registration failures
 type OlmError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code    string         `json:"code"`
+	Message string         `json:"message"`
+	Checks  []PostureCheck `json:"checks,omitempty"`
+}
+
+// PostureCheck is an organization's device posture requirement this device
+// doesn't meet. The server sends them when it refuses or ends a connection
+// for that reason, so the host application can show what to fix.
+type PostureCheck struct {
+	ID       string `json:"id"`                 // "platform", "osVersion" or a posture key such as "firewallEnabled"
+	Label    string `json:"label"`              // name to show, e.g. "Firewall"
+	Status   string `json:"status"`             // "fail", or "unknown" when the device didn't report it
+	Message  string `json:"message"`            // what is wrong and how to fix it
+	Current  string `json:"current,omitempty"`  // reported value (osVersion only)
+	Required string `json:"required,omitempty"` // required value (osVersion only)
 }
 
 // ExitNodeStatus represents the connectivity status of the client's own exit
@@ -402,13 +415,15 @@ func (s *API) SetRegistered(registered bool) {
 	}
 }
 
-// SetOlmError sets the registration error
-func (s *API) SetOlmError(code string, message string) {
+// SetOlmError sets the registration error. checks lists the device posture
+// requirements that aren't met, when that is the reason.
+func (s *API) SetOlmError(code string, message string, checks ...PostureCheck) {
 	s.statusMu.Lock()
 	defer s.statusMu.Unlock()
 	s.olmError = &OlmError{
 		Code:    code,
 		Message: message,
+		Checks:  checks,
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/network"
+	"github.com/fosrl/olm/api"
 	olmDevice "github.com/fosrl/olm/device"
 	"github.com/fosrl/olm/dns"
 	"github.com/fosrl/olm/peers"
@@ -24,8 +25,9 @@ import (
 
 // OlmErrorData represents the error data sent from the server
 type OlmErrorData struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code    string             `json:"code"`
+	Message string             `json:"message"`
+	Checks  []api.PostureCheck `json:"checks,omitempty"` // the device posture requirements this device doesn't meet
 }
 
 func (o *Olm) handleConnect(msg websocket.WSMessage) {
@@ -400,7 +402,7 @@ func (o *Olm) handleOlmError(msg websocket.WSMessage) {
 	logger.Error("Olm error (code: %s): %s", errorData.Code, errorData.Message)
 
 	// Set the olm error in the API server so it can be exposed via status
-	o.apiServer.SetOlmError(errorData.Code, errorData.Message)
+	o.apiServer.SetOlmError(errorData.Code, errorData.Message, errorData.Checks...)
 
 	// Invoke onOlmError callback if configured
 	if o.olmConfig.OnOlmError != nil {
@@ -434,7 +436,7 @@ func (o *Olm) handleTerminate(msg websocket.WSMessage) {
 			}
 
 			// Set the olm error in the API server so it can be exposed via status
-			o.apiServer.SetOlmError(errorData.Code, errorData.Message)
+			o.apiServer.SetOlmError(errorData.Code, errorData.Message, errorData.Checks...)
 		}
 	}
 
