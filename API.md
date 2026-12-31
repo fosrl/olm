@@ -173,6 +173,7 @@ Returns the current connection status, registration state, and peer information.
   - `peerAddress`: Peer's IP address in the tunnel
   - `holepunchConnected`: Whether holepunch connection is established
 - `networkSettings`: Current network configuration including tunnel IP
+- `udpBlocked`: The network blocks UDP, so olm reaches the exit node, and sites it has no direct connection to, over TCP port 443. That adds delay, so a host app should tell the user (omitted when false)
 - `dnsBlocked`: Number of DNS queries refused by the DNS blocklist since the tunnel started (omitted when zero)
 - `blockPage`: Block page state, present only while the server sends domains that get a block page or AI apps to govern (both need the same trusted certificate)
   - `active`: Whether browsers opening those domains are redirected to the block page. When false, their lookups fail like other blocked domains.

@@ -120,6 +120,7 @@ type StatusResponse struct {
 	GatewayActive   bool                    `json:"gatewayActive,omitempty"`
 	GatewaySiteIds  []int                   `json:"gatewaySiteIds,omitempty"`
 	DNSBlocked      uint64                  `json:"dnsBlocked,omitempty"`   // DNS queries refused by the blocklist since the tunnel started
+	UDPBlocked      bool                    `json:"udpBlocked,omitempty"`   // the network blocks UDP, so relayed traffic goes over TCP, which adds delay
 	BlockPage       *BlockPageStatus        `json:"blockPage,omitempty"`    // set while the server sends domains that get a block page, or AI apps to govern
 	AIGovernance    *AIGovernanceStatus     `json:"aiGovernance,omitempty"` // set while the server sends AI apps to govern
 
@@ -207,6 +208,7 @@ type API struct {
 	// dnsBlockedProvider reports the blocked query count. It is a callback
 	// because the count changes on every blocked query.
 	dnsBlockedProvider func() uint64
+	udpBlockedProvider func() bool
 	// blockPageProvider reports the block page status (nil when it is not in
 	// use) and blockPageCAProvider the CA certificate in PEM form (nil when
 	// there is none). blockPageRecheck checks the CA's trust again and
@@ -483,6 +485,18 @@ func (s *API) dnsBlocked() uint64 {
 	return s.dnsBlockedProvider()
 }
 
+// SetUDPBlockedProvider sets the function that reports whether the network
+// blocks UDP. Pass nil to clear it.
+func (s *API) SetUDPBlockedProvider(fn func() bool) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.udpBlockedProvider = fn
+}
+
+func (s *API) udpBlocked() bool {
+	return s.udpBlockedProvider != nil && s.udpBlockedProvider()
+}
+
 // SetBlockPageProviders sets the functions that report the block page status
 // and its CA certificate, and that check the CA's trust again. Pass nils to
 // clear them.
@@ -733,6 +747,7 @@ func (s *API) handleStatus(w http.ResponseWriter, r *http.Request) {
 		GatewayActive:   s.gatewayActive,
 		GatewaySiteIds:  s.gatewaySiteIds,
 		DNSBlocked:      s.dnsBlocked(),
+		UDPBlocked:      s.udpBlocked(),
 		BlockPage:       s.blockPage(),
 		AIGovernance:    s.aiGovernance(),
 
@@ -909,6 +924,7 @@ func (s *API) GetStatus() StatusResponse {
 		GatewayActive:   s.gatewayActive,
 		GatewaySiteIds:  s.gatewaySiteIds,
 		DNSBlocked:      s.dnsBlocked(),
+		UDPBlocked:      s.udpBlocked(),
 		BlockPage:       s.blockPage(),
 		AIGovernance:    s.aiGovernance(),
 

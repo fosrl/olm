@@ -3,11 +3,14 @@ package olm
 import (
 	"context"
 	"net"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/fosrl/newt/bind"
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/network"
+	"github.com/fosrl/newt/tcprelay"
 )
 
 // physicalBindReconcileInterval is how often the socket's interface pin is
@@ -40,7 +43,11 @@ func (o *Olm) pinToPhysicalInterface(conn *net.UDPConn, tunnelIface string) {
 	// change re-pins.
 	pin := physicalDefaultInterfaces(tunnelIface)
 
-	if err := bindSocketToInterface(conn, pin); err != nil {
+	rc, err := conn.SyscallConn()
+	if err == nil {
+		err = bindSocketToInterface(rc, pin)
+	}
+	if err != nil {
 		logger.Warn("Failed to pin UDP socket to physical interface (IPv4 index %d, IPv6 index %d): %v", pin.v4, pin.v6, err)
 		return
 	}
@@ -53,6 +60,29 @@ func (o *Olm) pinToPhysicalInterface(conn *net.UDPConn, tunnelIface string) {
 	if changed {
 		logger.Info("Pinned UDP socket to physical interface (IPv4 index %d, IPv6 index %d; 0 = follow routing table)", pin.v4, pin.v6)
 	}
+}
+
+// tcpRelayDialer opens the connections that replace the shared socket when UDP is
+// blocked. Like that socket, they must stay out of the tunnel.
+func (o *Olm) tcpRelayDialer(tunnelIface string) tcprelay.Dialer {
+	if !physicalBindSupported {
+		return tcprelay.Dialer{}
+	}
+	return tcprelay.Dialer{Control: func(network, _ string, rc syscall.RawConn) error {
+		pin := physicalDefaultInterfaces(tunnelIface)
+		if strings.HasSuffix(network, "6") {
+			pin.v4 = 0
+		} else {
+			pin.v6 = 0
+		}
+		if pin == (interfacePin{}) {
+			return nil
+		}
+		if err := bindSocketToInterface(rc, pin); err != nil {
+			logger.Debug("Failed to pin %s socket to physical interface: %v", network, err)
+		}
+		return nil
+	}}
 }
 
 // startPhysicalBindWatcher re-pins sb's socket whenever the routing table

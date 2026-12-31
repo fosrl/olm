@@ -279,6 +279,8 @@ func (o *Olm) initTunnelInfo(clientID string) error {
 	// packets, not just change what's reported to the server as "relay" (see
 	// SetEnabled's doc comment and https://github.com/fosrl/olm/issues/134).
 	o.holePunchManager.SetEnabled(o.tunnelConfig.Holepunch)
+	o.holePunchManager.SetTCPRelay(!o.tunnelConfig.DisableTCPRelay, o.tcpRelayDialer(o.tunnelConfig.InterfaceName))
+	o.apiServer.SetUDPBlockedProvider(o.holePunchManager.UDPBlocked)
 
 	return nil
 }
@@ -1121,6 +1123,7 @@ func (o *Olm) Close() {
 	// After the proxy, so a block page update still in flight sees it stopped.
 	o.stopBlockPage()
 	o.apiServer.SetDNSBlockedProvider(nil)
+	o.apiServer.SetUDPBlockedProvider(nil)
 	o.clearDNSBlocklist()
 	o.clearAIGovernance()
 
