@@ -8,6 +8,7 @@ import (
 	"github.com/fosrl/newt/bind"
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/network"
+	"github.com/fosrl/newt/util"
 )
 
 // physicalBindReconcileInterval is how often the socket's interface pin is
@@ -27,6 +28,11 @@ const physicalBindReconcileInterval = 30 * time.Second
 // socket: other traffic to those addresses still follows the tunnel routes.
 // macOS/iOS NetworkExtension providers get this behaviour from the OS, and
 // wireguard-windows does the same thing for its own socket.
+//
+// The physical default route is not always the way to an exit node: another
+// VPN can take that traffic with a policy rule or a more specific route, and
+// the pin would then cut the client off. On Linux it is dropped in that case
+// (see followExitNodeRoutes) and the routing table decides.
 
 // pinToPhysicalInterface pins conn to the current physical default-route
 // interface(s). Errors are logged; the socket is left as it was.
@@ -39,6 +45,14 @@ func (o *Olm) pinToPhysicalInterface(conn *net.UDPConn, tunnelIface string) {
 	// offline) clears the pin so the routing table decides; the next route
 	// change re-pins.
 	pin := physicalDefaultInterfaces(tunnelIface)
+
+	o.physicalBindMu.Lock()
+	var exitNodes []net.IP
+	for _, addrs := range o.physicalBindExitNodes {
+		exitNodes = append(exitNodes, addrs...)
+	}
+	o.physicalBindMu.Unlock()
+	pin = followExitNodeRoutes(pin, tunnelIface, exitNodes)
 
 	if err := bindSocketToInterface(conn, pin); err != nil {
 		logger.Warn("Failed to pin UDP socket to physical interface (IPv4 index %d, IPv6 index %d): %v", pin.v4, pin.v6, err)
@@ -53,6 +67,41 @@ func (o *Olm) pinToPhysicalInterface(conn *net.UDPConn, tunnelIface string) {
 	if changed {
 		logger.Info("Pinned UDP socket to physical interface (IPv4 index %d, IPv6 index %d; 0 = follow routing table)", pin.v4, pin.v6)
 	}
+}
+
+// pinForExitNodes tells the pin which exit nodes the socket has to reach, and
+// checks it again. Call it before anything is sent to them. The addresses are
+// kept for the watcher, so that a route change needs no DNS lookup.
+func (o *Olm) pinForExitNodes(endpoints []string) {
+	if !physicalBindChecksExitNodes || o.sharedBind == nil {
+		return
+	}
+
+	o.physicalBindMu.Lock()
+	known := o.physicalBindExitNodes
+	o.physicalBindMu.Unlock()
+
+	exitNodes := make(map[string][]net.IP, len(endpoints))
+	for _, endpoint := range endpoints {
+		hosts, err := util.ResolveDomainAllUpstream(endpoint, o.tunnelConfig.PublicDNS)
+		if err != nil {
+			// Keep what is known, e.g. while the network is down.
+			logger.Debug("Failed to resolve exit node %s for the UDP socket pin: %v", endpoint, err)
+			exitNodes[endpoint] = known[endpoint]
+			continue
+		}
+		for _, host := range hosts {
+			if ip := net.ParseIP(host); ip != nil {
+				exitNodes[endpoint] = append(exitNodes[endpoint], ip)
+			}
+		}
+	}
+
+	o.physicalBindMu.Lock()
+	o.physicalBindExitNodes = exitNodes
+	o.physicalBindMu.Unlock()
+
+	o.pinToPhysicalInterface(o.sharedBind.GetUDPConn(), o.tunnelConfig.InterfaceName)
 }
 
 // startPhysicalBindWatcher re-pins sb's socket whenever the routing table
@@ -105,6 +154,7 @@ func (o *Olm) stopPhysicalBindWatcher() {
 		o.physicalBindCancel = nil
 	}
 	o.physicalBindPin = interfacePin{}
+	o.physicalBindExitNodes = nil
 }
 
 // interfacePin is the interface index the socket sends IPv4 and IPv6
