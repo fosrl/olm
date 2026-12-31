@@ -12,6 +12,12 @@ import (
 
 const physicalBindSupported = true
 
+const physicalBindChecksExitNodes = false
+
+func followExitNodeRoutes(pin interfacePin, _ string, _ []net.IP) interfacePin {
+	return pin
+}
+
 // IP_UNICAST_IF from ws2ipdef.h.
 const ipUnicastIf = 31
 

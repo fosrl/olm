@@ -145,6 +145,9 @@ type Olm struct {
 	physicalBindMu     sync.Mutex
 	physicalBindCancel context.CancelFunc
 	physicalBindPin    interfacePin
+	// physicalBindExitNodes holds the addresses of each exit node endpoint,
+	// see pinForExitNodes.
+	physicalBindExitNodes map[string][]net.IP
 
 	// endpointFamily* run the watcher that picks exit node addresses again
 	// when the host's address families change (see endpoint_family.go).
@@ -949,6 +952,12 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 		}
 		o.hpBypassEndpoints = newBypassEndpoints
 		o.hpBypassMu.Unlock()
+
+		endpoints := make([]string, len(hpExitNodes))
+		for i, node := range hpExitNodes {
+			endpoints[i] = node.Endpoint
+		}
+		o.pinForExitNodes(endpoints)
 
 		// Start hole punching using the manager
 		logger.Info("Starting hole punch for %d exit nodes", len(exitNodes))

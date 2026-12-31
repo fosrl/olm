@@ -347,9 +347,12 @@ func (o *Olm) syncExitNodes(expectedExitNodes []SyncExitNode) {
 
 	// Build a map of expected exit nodes by endpoint
 	expectedExitNodeMap := make(map[string]SyncExitNode)
+	endpoints := make([]string, 0, len(expectedExitNodes))
 	for _, exitNode := range expectedExitNodes {
 		expectedExitNodeMap[exitNode.Endpoint] = exitNode
+		endpoints = append(endpoints, exitNode.Endpoint)
 	}
+	o.pinForExitNodes(endpoints)
 
 	// Get current exit nodes from hole punch manager
 	currentExitNodes := o.holePunchManager.GetExitNodes()
