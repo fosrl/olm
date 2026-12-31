@@ -255,13 +255,15 @@ func (o *Olm) initTunnelInfo(clientID string) error {
 	}
 
 	// Pin before anything is sent so no packet can be routed into the tunnel.
-	o.pinToPhysicalInterface(udpConn, o.tunnelConfig.InterfaceName)
+	o.pinToPhysicalInterface(o.tunnelConfig.InterfaceName, udpConn)
 
 	sharedBind, err := bind.New(udpConn)
 	if err != nil {
 		_ = udpConn.Close()
 		return fmt.Errorf("failed to create shared bind: %w", err)
 	}
+
+	o.addIPv6Socket(sharedBind)
 
 	o.sharedBind = sharedBind
 	o.startPhysicalBindWatcher(sharedBind, o.tunnelConfig.InterfaceName)
@@ -1561,13 +1563,14 @@ func (o *Olm) RebindSocket() error {
 		newPort = currentPort
 	}
 
-	o.pinToPhysicalInterface(newConn, o.tunnelConfig.InterfaceName)
+	o.pinToPhysicalInterface(o.tunnelConfig.InterfaceName, newConn)
 
 	// Rebind the shared bind with the new connection
 	if err := o.sharedBind.Rebind(newConn); err != nil {
 		newConn.Close()
 		return fmt.Errorf("failed to rebind shared bind: %w", err)
 	}
+	o.addIPv6Socket(o.sharedBind)
 
 	logger.Info("Successfully rebound UDP socket on port %d", newPort)
 

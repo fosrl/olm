@@ -13,7 +13,8 @@ protocol, the server's part and the reasons for the design are in
 | `peers/manager.go` | Changes the WireGuard peers and the gateway bypass routes |
 | `olm/peer.go` | Handles `olm/wg/peer/punch` and `olm/wg/peer/local-endpoints` |
 | `olm/connect.go` | Gives the monitor its IPv6 source, `PublicIPv6Endpoint` in newt's `holepunch/ipv6.go` |
-| `olm/address_family.go` | Opens the shared socket IPv4-only on Windows |
+| `olm/address_family.go` | Picks the address family of the shared socket, and opens the second one on Windows |
+| `olm/physical_bind*.go` | Keeps the sockets' packets out of the tunnel |
 | `websocket/version.go` | `SupportsPunch`: the server is 1.29.0 or later |
 
 Public IPv6 addresses and router mapped ports are "local endpoints" in this code.
@@ -45,6 +46,23 @@ Each site has a `directUpgrade`:
 - At most 4 IPv6 addresses per site are probed. The site lists its preferred
   source address first: it replies from that one, so a stateful firewall on this
   side drops the replies to probes sent to another.
+
+## Windows
+
+Windows has two sockets on the same port, one per address family. With another VPN's
+adapter active, a dual-stack socket could send to an IPv4 address from that adapter's
+IPv6 address, which Windows rejects (olm#134). newt does the same on Windows.
+
+- `SharedBind` picks the socket by destination, see `bind/shared_bind.go` in newt.
+- The IPv6 socket is also opened on a network without IPv6, so nothing has to happen
+  when that changes. If it can't be opened, olm logs that and uses IPv4 only.
+- Each socket is pinned to the interface with the default route of its family. Without
+  that, IPv6 packets would go back into the tunnel in gateway mode. `IP_UNICAST_IF`
+  takes the interface index in network byte order, `IPV6_UNICAST_IF` in host order.
+
+Tested on Windows Server 2025, 2026-12-31: dual-stack and IPv6-only hosts as client and
+as site, gateway mode, relaying over IPv6, a rebind, IPv6 going away and coming back,
+and WireGuard for Windows as a second VPN. olm#134 itself could not be reproduced there.
 
 ## Losing an active local endpoint
 

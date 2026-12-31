@@ -13,6 +13,6 @@ func physicalDefaultInterfaces(tunnelIface string) interfacePin {
 	return interfacePin{}
 }
 
-func bindSocketToInterface(rc syscall.RawConn, pin interfacePin) error {
+func bindSocketToInterface(rc syscall.RawConn, ipv6 bool, pin interfacePin) error {
 	return nil
 }

@@ -31,10 +31,11 @@ const physicalBindReconcileInterval = 30 * time.Second
 // macOS/iOS NetworkExtension providers get this behaviour from the OS, and
 // wireguard-windows does the same thing for its own socket.
 
-// pinToPhysicalInterface pins conn to the current physical default-route
-// interface(s). Errors are logged; the socket is left as it was.
-func (o *Olm) pinToPhysicalInterface(conn *net.UDPConn, tunnelIface string) {
-	if !physicalBindSupported || conn == nil {
+// pinToPhysicalInterface pins conns to the current physical default-route
+// interface(s). Errors are logged; the socket is left as it was. nil conns are
+// skipped.
+func (o *Olm) pinToPhysicalInterface(tunnelIface string, conns ...*net.UDPConn) {
+	if !physicalBindSupported {
 		return
 	}
 
@@ -43,13 +44,19 @@ func (o *Olm) pinToPhysicalInterface(conn *net.UDPConn, tunnelIface string) {
 	// change re-pins.
 	pin := physicalDefaultInterfaces(tunnelIface)
 
-	rc, err := conn.SyscallConn()
-	if err == nil {
-		err = bindSocketToInterface(rc, pin)
-	}
-	if err != nil {
-		logger.Warn("Failed to pin UDP socket to physical interface (IPv4 index %d, IPv6 index %d): %v", pin.v4, pin.v6, err)
-		return
+	for _, conn := range conns {
+		if conn == nil {
+			continue
+		}
+		local, _ := conn.LocalAddr().(*net.UDPAddr)
+		rc, err := conn.SyscallConn()
+		if err == nil {
+			err = bindSocketToInterface(rc, local != nil && local.IP.To4() == nil, pin)
+		}
+		if err != nil {
+			logger.Warn("Failed to pin UDP socket %v to physical interface (IPv4 index %d, IPv6 index %d): %v", local, pin.v4, pin.v6, err)
+			return
+		}
 	}
 
 	o.physicalBindMu.Lock()
@@ -70,7 +77,8 @@ func (o *Olm) tcpRelayDialer(tunnelIface string) tcprelay.Dialer {
 	}
 	return tcprelay.Dialer{Control: func(network, _ string, rc syscall.RawConn) error {
 		pin := physicalDefaultInterfaces(tunnelIface)
-		if strings.HasSuffix(network, "6") {
+		ipv6 := strings.HasSuffix(network, "6")
+		if ipv6 {
 			pin.v4 = 0
 		} else {
 			pin.v6 = 0
@@ -78,14 +86,14 @@ func (o *Olm) tcpRelayDialer(tunnelIface string) tcprelay.Dialer {
 		if pin == (interfacePin{}) {
 			return nil
 		}
-		if err := bindSocketToInterface(rc, pin); err != nil {
+		if err := bindSocketToInterface(rc, ipv6, pin); err != nil {
 			logger.Debug("Failed to pin %s socket to physical interface: %v", network, err)
 		}
 		return nil
 	}}
 }
 
-// startPhysicalBindWatcher re-pins sb's socket whenever the routing table
+// startPhysicalBindWatcher re-pins sb's sockets whenever the routing table
 // changes (and periodically), so the pin follows network switches such as
 // Wi-Fi to Ethernet. Stopped by stopPhysicalBindWatcher.
 func (o *Olm) startPhysicalBindWatcher(sb *bind.SharedBind, tunnelIface string) {
@@ -105,7 +113,7 @@ func (o *Olm) startPhysicalBindWatcher(sb *bind.SharedBind, tunnelIface string) 
 		if ctx.Err() != nil || sb.IsClosed() {
 			return
 		}
-		o.pinToPhysicalInterface(sb.GetUDPConn(), tunnelIface)
+		o.pinToPhysicalInterface(tunnelIface, sb.GetUDPConn(), sb.GetIPv6Conn())
 	}
 
 	if err := network.WatchRouteChanges(ctx, reconcile); err != nil {

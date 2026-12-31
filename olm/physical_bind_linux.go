@@ -76,7 +76,7 @@ func defaultRouteInterface(family, tunnelIndex int) uint32 {
 // another interface are still received) and needs no capability. Index 0
 // clears the pin for that family. The shared socket is dual-stack, and
 // IPv4-mapped destinations use the IPv4 setting.
-func bindSocketToInterface(rc syscall.RawConn, pin interfacePin) error {
+func bindSocketToInterface(rc syscall.RawConn, _ bool, pin interfacePin) error {
 	var sockErr error
 	if err := rc.Control(func(fd uintptr) {
 		// Both options take the index in network byte order.

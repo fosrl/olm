@@ -85,7 +85,7 @@ func TestPhysicalBindNetns(t *testing.T) {
 	}
 
 	o := &Olm{}
-	o.pinToPhysicalInterface(conn, "olm")
+	o.pinToPhysicalInterface("olm", conn)
 	if got := sendsVia(t, conn, endpoint, ifaces...); got != "phys0" {
 		t.Fatalf("pinned socket sent via %q, want phys0", got)
 	}

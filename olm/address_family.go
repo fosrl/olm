@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"runtime"
 
+	"github.com/fosrl/newt/bind"
 	"github.com/fosrl/newt/logger"
 	"github.com/fosrl/newt/nat64"
 	"github.com/fosrl/newt/util"
@@ -25,15 +26,11 @@ var (
 // see network.ConfigureInterface - but the transport reaching the
 // server/site endpoint isn't restricted to IPv4).
 //
-// On Windows, a dual-stack wildcard bind is unreliable when another VPN's
-// virtual adapter is also active: Windows can select that adapter's IPv6
-// address as the implicit local address for a send to an IPv4 destination,
-// which the OS then rejects outright (WSAEINVAL, "The requested address is
-// not valid in its context"). RebindSocket already worked around this for
-// its own bind by using "udp4" explicitly; do the same here for the initial
-// bind so olm doesn't need a second VPN active to hit it. This does mean
-// Windows can't reach an IPv6-only exit node/site, same trade-off
-// RebindSocket already made. See https://github.com/fosrl/olm/issues/134.
+// On Windows it is IPv4-only, and IPv6 has a socket of its own (addIPv6Socket).
+// With another VPN's adapter active, Windows can pick that adapter's IPv6
+// address as the source of a packet a dual-stack socket sends to an IPv4
+// address, and then reject it. See bind.SeparateIPv6Socket and
+// https://github.com/fosrl/olm/issues/134.
 //
 // On macOS and iOS, inside a NetworkExtension packet tunnel provider, a
 // dual-stack socket can't send to IPv4(-mapped) destinations at all when
@@ -45,9 +42,10 @@ var (
 // RebindSocket, which the apps call on network changes.
 // See https://github.com/fosrl/apple/issues/77.
 func sharedBindNetwork() string {
-	switch runtime.GOOS {
-	case "windows":
+	if bind.SeparateIPv6Socket {
 		return "udp4"
+	}
+	switch runtime.GOOS {
 	case "darwin", "ios":
 		if util.HasRoute(routeProbeIPv4) && !util.HasRoute(routeProbeIPv6) {
 			logger.Info("Network has IPv4 but no IPv6 route, binding the shared UDP socket IPv4-only")
@@ -55,6 +53,15 @@ func sharedBindNetwork() string {
 		}
 	}
 	return "udp"
+}
+
+// addIPv6Socket gives sharedBind its IPv6 socket on Windows and does nothing
+// elsewhere. It is also opened while the network has no IPv6, so that nothing
+// has to happen when that changes.
+func (o *Olm) addIPv6Socket(sharedBind *bind.SharedBind) {
+	sharedBind.AddIPv6Socket(func(conn *net.UDPConn) {
+		o.pinToPhysicalInterface(o.tunnelConfig.InterfaceName, conn)
+	})
 }
 
 // SetNAT64Address tells olm the network's NAT64 prefix, given as the address
