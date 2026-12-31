@@ -426,7 +426,7 @@ func (c *Client) SendMessage(messageType string, data interface{}) error {
 		Data: data,
 	}
 
-	logger.Debug("websocket: Sending message: %s, data: %+v", messageType, data)
+	logger.Debug("websocket: Sending message: %s, data: %+v", messageType, redactSecrets(data))
 
 	c.writeMux.Lock()
 	defer c.writeMux.Unlock()
@@ -604,8 +604,8 @@ func (c *Client) getToken() (string, []ExitNode, string, error) {
 	req.Header.Set("X-CSRF-Token", "x-csrf-protection")
 	req.Header.Set("User-Agent", userAgent)
 
-	// print out the request for debugging
-	logger.Debug("websocket: Requesting token from %s with body: %s", req.URL.String(), string(jsonData))
+	// The body has the secret and user token, so it is not logged
+	logger.Debug("websocket: Requesting token from %s", req.URL.String())
 
 	// Make the request
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -650,7 +650,7 @@ func (c *Client) getToken() (string, []ExitNode, string, error) {
 		return "", nil, "", fmt.Errorf("received empty token from server")
 	}
 
-	logger.Debug("websocket: Received token: %s", tokenResp.Data.Token)
+	logger.Debug("websocket: Received token")
 
 	return tokenResp.Data.Token, tokenResp.Data.ExitNodes, tokenResp.Data.ServerVersion, nil
 }
@@ -909,7 +909,7 @@ func (c *Client) sendPing() {
 		ConfigVersion: configVersion,
 	}
 
-	logger.Debug("websocket: Sending ping: %+v", pingMsg)
+	logger.Debug("websocket: Sending ping: %+v", redactSecrets(pingData))
 
 	c.writeMux.Lock()
 	err := conn.SetWriteDeadline(time.Now().Add(writeDeadline))

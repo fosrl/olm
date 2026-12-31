@@ -76,7 +76,6 @@ func ConfigurePeer(dev *device.Device, siteConfig SiteConfig, privateKey wgtypes
 
 	// Construct WireGuard config for this peer
 	var configBuilder strings.Builder
-	configBuilder.WriteString(fmt.Sprintf("private_key=%s\n", hex.EncodeToString(privateKey[:])))
 	configBuilder.WriteString(fmt.Sprintf("public_key=%s\n", publicKeyHex))
 
 	// Add each allowed IP separately
@@ -90,7 +89,9 @@ func ConfigurePeer(dev *device.Device, siteConfig SiteConfig, privateKey wgtypes
 	config := configBuilder.String()
 	logger.Debug("Configuring peer with config: %s", config)
 
-	if err := dev.IpcSet(config); err != nil {
+	// The private key is added after logging so it never ends up in the logs
+	privateKeyConfig := fmt.Sprintf("private_key=%s\n", hex.EncodeToString(privateKey[:]))
+	if err := dev.IpcSet(privateKeyConfig + config); err != nil {
 		return fmt.Errorf("failed to configure WireGuard peer: %v", err)
 	}
 

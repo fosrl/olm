@@ -1,6 +1,7 @@
 package olm
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/fosrl/olm/dns"
@@ -260,4 +261,18 @@ type TunnelConfig struct {
 	// apply server-pushed gateway updates only for the resource the user
 	// actually connected through.
 	GatewaySiteResourceId int
+}
+
+// String hides the credentials, so the config can be logged. The apps log it
+// with %+v too, which uses this method.
+func (c TunnelConfig) String() string {
+	if c.Secret != "" {
+		c.Secret = "[redacted]"
+	}
+	if c.UserToken != "" {
+		c.UserToken = "[redacted]"
+	}
+	// plain has no String method, so this doesn't call itself
+	type plain TunnelConfig
+	return fmt.Sprintf("%+v", plain(c))
 }
