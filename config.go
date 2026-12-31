@@ -614,6 +614,10 @@ func mergeConfigs(dest, src *OlmConfig) {
 		dest.OverrideDNS = src.OverrideDNS
 		dest.sources["overrideDNS"] = string(SourceFile)
 	}
+	if src.TunnelDNS {
+		dest.TunnelDNS = src.TunnelDNS
+		dest.sources["tunnelDNS"] = string(SourceFile)
+	}
 	if src.DisableRelay {
 		dest.DisableRelay = src.DisableRelay
 		dest.sources["disableRelay"] = string(SourceFile)
