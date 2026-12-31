@@ -226,3 +226,43 @@ func TestSwitchToIPv6DropsPendingRelay(t *testing.T) {
 		t.Errorf("%d relay requests pending after switching to IPv6", len(pm.relayBatch.items))
 	}
 }
+
+// After a network change, a direct address that stopped working is left within a few quick
+// probes, and one that still works is kept.
+func TestNetworkChangedRechecksDirectEndpoints(t *testing.T) {
+	const deadSite, liveSite = 1, 2
+
+	pm := newTestPeerMonitor(t)
+	pm.running = true
+	t.Cleanup(func() { pm.unlocalBatch.close(); pm.relayBatch.close() })
+
+	endpoints := map[int]string{deadSite: startUnreachableEndpoint(t), liveSite: startReachableEndpoint(t)}
+	for siteID, endpoint := range endpoints {
+		pm.localEndpoints[siteID] = []string{endpoint}
+		pm.localActiveEndpoint[siteID] = endpoint
+	}
+	fellBack := make(chan int, 2)
+	pm.SetLocalConnectionCallbacks(func(int, string) {}, func(siteID int) { fellBack <- siteID })
+
+	pm.NetworkChanged()
+
+	select {
+	case siteID := <-fellBack:
+		if siteID != deadSite {
+			t.Fatalf("site %d fell back, want %d", siteID, deadSite)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unreachable site did not fall back")
+	}
+	select {
+	case siteID := <-fellBack:
+		t.Fatalf("site %d fell back too", siteID)
+	case <-time.After(700 * time.Millisecond):
+	}
+
+	pm.mutex.Lock()
+	defer pm.mutex.Unlock()
+	if got := pm.localActiveEndpoint[liveSite]; got != endpoints[liveSite] {
+		t.Errorf("active endpoint of the reachable site = %q, want %q", got, endpoints[liveSite])
+	}
+}

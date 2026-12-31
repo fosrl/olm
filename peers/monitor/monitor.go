@@ -983,28 +983,7 @@ func (pm *PeerMonitor) checkLocalEndpoints() bool {
 
 			if failureCount >= maxAttempts {
 				logger.Warn("Local endpoint %s for site %d failed %d times, falling back to public/relay logic", activeEndpoint, siteID, failureCount)
-
-				pm.mutex.Lock()
-				pm.localActiveEndpoint[siteID] = ""
-				pm.localFailures[siteID] = 0
-				pm.holepunchFailures[siteID] = 0 // don't immediately re-trigger relay on stale failures
-				// The holepunch backoff timer keeps climbing while a local endpoint is
-				// active (checkHolepunchEndpoints skips those sites but backoff still
-				// applies), so reset it here to avoid the resumed public/relay logic
-				// being stuck polling at a stale, heavily-backed-off interval.
-				pm.holepunchCurrentInterval = pm.holepunchMinInterval
-				publicEndpoint := pm.holepunchEndpoints[siteID]
-				remainingLocal := remainingLocalCandidates(pm.localEndpoints[siteID], activeEndpoint)
-				pm.mutex.Unlock()
-
-				pm.deactivateLocalEndpoint(siteID)
-
-				// Don't wait out the next backed-off checkHolepunchEndpoints tick to find out
-				// whether the public endpoint is reachable - rapidly test it (and any untried
-				// local candidates) now so a total connectivity loss triggers relay within
-				// ~1-2 seconds instead of potentially tens of seconds.
-				go pm.rapidTestOnLocalFallback(siteID, publicEndpoint, remainingLocal)
-				return true
+				return pm.fallBackFromLocal(siteID, activeEndpoint)
 			}
 			// Test again at the minimum interval to find out quickly whether it is gone
 			return failureCount == 1
@@ -1033,6 +1012,56 @@ func (pm *PeerMonitor) checkLocalEndpoints() bool {
 		}
 		return false
 	})
+}
+
+// fallBackFromLocal stops using a site's active local endpoint and looks for another way to
+// reach the site. It returns false if the site has already moved off that endpoint.
+func (pm *PeerMonitor) fallBackFromLocal(siteID int, activeEndpoint string) bool {
+	pm.mutex.Lock()
+	if !pm.running || pm.localActiveEndpoint[siteID] != activeEndpoint {
+		pm.mutex.Unlock()
+		return false
+	}
+	pm.localActiveEndpoint[siteID] = ""
+	pm.localFailures[siteID] = 0
+	pm.holepunchFailures[siteID] = 0 // don't immediately re-trigger relay on stale failures
+	// The holepunch backoff timer keeps climbing while a local endpoint is
+	// active (checkHolepunchEndpoints skips those sites but backoff still
+	// applies), so reset it here to avoid the resumed public/relay logic
+	// being stuck polling at a stale, heavily-backed-off interval.
+	pm.holepunchCurrentInterval = pm.holepunchMinInterval
+	publicEndpoint := pm.holepunchEndpoints[siteID]
+	remainingLocal := remainingLocalCandidates(pm.localEndpoints[siteID], activeEndpoint)
+	pm.mutex.Unlock()
+
+	pm.deactivateLocalEndpoint(siteID)
+
+	// Don't wait out the next backed-off checkHolepunchEndpoints tick to find out
+	// whether the public endpoint is reachable - rapidly test it (and any untried
+	// local candidates) now so a total connectivity loss triggers relay within
+	// ~1-2 seconds instead of potentially tens of seconds.
+	go pm.rapidTestOnLocalFallback(siteID, publicEndpoint, remainingLocal)
+	return true
+}
+
+// recheckLocalEndpoint finds out quickly whether a site's active local endpoint still works
+// after a network change, and falls back from it if not.
+func (pm *PeerMonitor) recheckLocalEndpoint(siteID int, endpoint string) {
+	pm.mutex.Lock()
+	interval, timeout, maxAttempts := pm.rapidTestInterval, pm.rapidTestTimeout, pm.rapidTestMaxAttempts
+	pm.mutex.Unlock()
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(interval)
+		}
+		if pm.holepunchTester.TestEndpoint(endpoint, timeout).Success {
+			return
+		}
+	}
+	if pm.fallBackFromLocal(siteID, endpoint) {
+		logger.Info("Local endpoint %s for site %d does not work on the new network, looking for another path", endpoint, siteID)
+	}
 }
 
 // activateLocalEndpoint invokes the switch callback and notifies the server that a local

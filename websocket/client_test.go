@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -147,5 +149,118 @@ func TestDialContextReportsTargetsBeforeDialing(t *testing.T) {
 	remoteHost, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 	if remoteHost != reported[0] {
 		t.Fatalf("dialed %s, but reported %v", remoteHost, reported)
+	}
+}
+
+// reconnectTestServer accepts websockets and reports each one. The first hang requests are
+// left without an answer, like a dial over a network that is gone.
+func reconnectTestServer(t *testing.T, hang int32) (*Client, <-chan struct{}, <-chan struct{}) {
+	t.Helper()
+	requested := make(chan struct{}, 10)
+	accepted := make(chan struct{}, 10)
+	stop := make(chan struct{})
+	var requests atomic.Int32
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := requests.Add(1)
+		requested <- struct{}{}
+		if n <= hang {
+			<-stop
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		accepted <- struct{}{}
+		<-stop
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(stop) })
+
+	c := newTestClient()
+	c.isDisconnected = false
+	c.config = &Config{}
+	c.baseURL = srv.URL
+	c.token = "test"
+	c.pongWait = time.Minute
+	c.reconnectInterval = 10 * time.Millisecond
+	t.Cleanup(func() {
+		close(c.done)
+		if conn := c.getConn(); conn != nil {
+			conn.Close()
+		}
+	})
+	return c, requested, accepted
+}
+
+func waitFor(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func TestReconnectReplacesLiveConnection(t *testing.T) {
+	c, _, accepted := reconnectTestServer(t, 0)
+	go c.connectWithRetry()
+	waitFor(t, accepted, "the first connection")
+	for c.getConn() == nil {
+		time.Sleep(time.Millisecond)
+	}
+
+	c.Reconnect()
+	waitFor(t, accepted, "the second connection")
+
+	// The old connection's read pump must not start a third one
+	select {
+	case <-accepted:
+		t.Fatal("reconnected twice")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestReconnectAbandonsDialInProgress(t *testing.T) {
+	c, requested, accepted := reconnectTestServer(t, 1)
+	go c.connectWithRetry()
+	waitFor(t, requested, "the first dial")
+
+	c.Reconnect()
+	waitFor(t, accepted, "a connection from the second dial")
+}
+
+// The lookup of the server's address may be stuck on a DNS server of the old network.
+func TestReconnectAbandonsLookupInProgress(t *testing.T) {
+	c, _, accepted := reconnectTestServer(t, 0)
+	c.reconnectInterval = time.Minute // connecting again must not wait for this
+	looking := make(chan struct{}, 10)
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
+	var lookups atomic.Int32
+	c.publicDNS = func() []string {
+		looking <- struct{}{}
+		if lookups.Add(1) == 1 {
+			<-stuck
+		}
+		return nil
+	}
+	go c.connectWithRetry()
+	waitFor(t, looking, "the first lookup")
+
+	c.Reconnect()
+	waitFor(t, accepted, "a connection after the second lookup")
+}
+
+func TestReconnectDoesNothingWhileDisconnected(t *testing.T) {
+	c, requested, _ := reconnectTestServer(t, 0)
+	c.isDisconnected = true
+	c.Reconnect()
+	select {
+	case <-requested:
+		t.Fatal("connected while disconnected on purpose, as in low power mode")
+	case <-time.After(100 * time.Millisecond):
 	}
 }

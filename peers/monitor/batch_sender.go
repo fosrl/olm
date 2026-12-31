@@ -305,6 +305,21 @@ func (b *batchSender) run() {
 	}
 }
 
+// resendSoon makes every item that is awaiting acknowledgement due again at the next retry
+// check, with a fresh set of attempts. Messages sent over a connection that was just replaced
+// may never have reached the server.
+func (b *batchSender) resendSoon() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, item := range b.items {
+		if item.attempts > 0 {
+			item.attempts = 1
+			item.lastSent = time.Time{}
+		}
+	}
+	b.lastAck = time.Time{}
+}
+
 // close stops the background retry loop. The sender must not be used again afterwards.
 func (b *batchSender) close() {
 	select {

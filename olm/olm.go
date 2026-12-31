@@ -829,6 +829,11 @@ func (o *Olm) StartTunnel(config TunnelConfig) {
 
 		if o.registered {
 			o.websocket.StartPingMonitor()
+			if pm := o.getPeerManager(); pm != nil {
+				if peerMonitor := pm.GetPeerMonitor(); peerMonitor != nil {
+					peerMonitor.ServerReconnected()
+				}
+			}
 
 			logger.Debug("Already registered, skipping registration")
 			return nil
@@ -1504,8 +1509,9 @@ func (o *Olm) PokeConnection() {
 }
 
 // RebindSocket recreates the UDP socket when network connectivity changes.
-// This is necessary on macOS/iOS when transitioning between WiFi and cellular,
-// as the old socket becomes stale and can no longer route packets.
+// This is necessary on macOS, iOS and Android when transitioning between WiFi and
+// cellular, as the old socket becomes stale and can no longer route packets. It also
+// replaces the connection to the server and checks again whether sites are reachable.
 // Call this method when detecting a network path change.
 func (o *Olm) RebindSocket() error {
 	if o.sharedBind == nil {
@@ -1582,6 +1588,11 @@ func (o *Olm) RebindSocket() error {
 		o.holePunchManager.RefreshAddresses()
 	}
 	go o.refreshEndpointFamilies()
+
+	// The connection to the server is tied to the old network's address too
+	if o.websocket != nil {
+		o.websocket.Reconnect()
+	}
 
 	// Check if we're in low power mode before triggering hole punch
 	o.powerModeMu.Lock()

@@ -141,8 +141,9 @@ func (pm *PeerMonitor) SetDirectUpgradeDisabled(disabled bool) {
 	pm.directUpgradeDisabled = disabled
 }
 
-// NetworkChanged makes every relayed site try for a direct connection again soon. Call it
-// when this client's network changes.
+// NetworkChanged checks soon whether sites with a direct connection can still be reached, and
+// makes relayed ones try for a direct connection again. Call it when this client's network
+// changes.
 func (pm *PeerMonitor) NetworkChanged() {
 	pm.mutex.Lock()
 	defer pm.mutex.Unlock()
@@ -153,6 +154,28 @@ func (pm *PeerMonitor) NetworkChanged() {
 		if pm.relayedPeers[siteID] || pm.hasPublicIPv6Locked(siteID) {
 			pm.upgradeLocked(siteID).networkChanged(now)
 		}
+	}
+
+	if !pm.running || pm.holepunchTester == nil || pm.lowPowerLocked() {
+		return
+	}
+	for siteID, endpoint := range pm.localActiveEndpoint {
+		if endpoint != "" {
+			go pm.recheckLocalEndpoint(siteID, endpoint)
+		}
+	}
+	// Hole punched sites are found out by the regular checks, so run those often again
+	select {
+	case pm.holepunchUpdateChan <- struct{}{}:
+	default:
+	}
+}
+
+// ServerReconnected sends requests the server hasn't answered again soon, rather than when
+// their backed off retry is due. Call it when the connection to the server is replaced.
+func (pm *PeerMonitor) ServerReconnected() {
+	for _, batch := range []*batchSender{pm.relayBatch, pm.unrelayBatch, pm.localBatch, pm.unlocalBatch} {
+		batch.resendSoon()
 	}
 }
 

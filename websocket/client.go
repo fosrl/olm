@@ -104,6 +104,7 @@ type Client struct {
 	isConnected       bool
 	isDisconnected    bool // Flag to track if client is intentionally disconnected
 	reconnectMux      sync.RWMutex
+	cancelDial        context.CancelFunc // stops the dial in progress, guarded by connMux
 	pingInterval      time.Duration
 	pongWait          time.Duration // read deadline window; if no pong/message arrives within it, the connection is considered dead
 	onConnect         func() error
@@ -215,11 +216,7 @@ func (c *Client) dialContext(ctx context.Context, network, addr string) (net.Con
 		return nil, err
 	}
 
-	var publicDNS []string
-	if c.publicDNS != nil {
-		publicDNS = c.publicDNS()
-	}
-	ips, err := util.ResolveDomainAllUpstream(host, publicDNS)
+	ips, err := c.resolve(ctx, host)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve %s: %w", host, err)
 	}
@@ -241,6 +238,30 @@ func (c *Client) dialContext(ctx context.Context, network, addr string) (net.Con
 		lastErr = err
 	}
 	return nil, lastErr
+}
+
+// resolve looks up the server host. It returns as soon as ctx is done: after a network
+// change the lookup may be waiting for a DNS server that only the old network could reach.
+func (c *Client) resolve(ctx context.Context, host string) ([]string, error) {
+	type result struct {
+		ips []string
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var publicDNS []string
+		if c.publicDNS != nil {
+			publicDNS = c.publicDNS()
+		}
+		ips, err := util.ResolveDomainAllUpstream(host, publicDNS)
+		done <- result{ips, err}
+	}()
+	select {
+	case r := <-done:
+		return r.ips, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // withNAT64 appends, after the resolved addresses, the NAT64-synthesized
@@ -655,6 +676,9 @@ func (c *Client) getToken() (string, []ExitNode, string, error) {
 	return tokenResp.Data.Token, tokenResp.Data.ExitNodes, tokenResp.Data.ServerVersion, nil
 }
 
+// errDialAbandoned means Reconnect stopped a dial that was in progress.
+var errDialAbandoned = errors.New("dial abandoned because the network changed")
+
 func (c *Client) connectWithRetry() {
 	for {
 		select {
@@ -673,6 +697,10 @@ func (c *Client) connectWithRetry() {
 					}
 					// Continue retrying after auth error
 					time.Sleep(c.reconnectInterval)
+					continue
+				}
+				if errors.Is(err, errDialAbandoned) {
+					logger.Info("websocket: Connecting again because the network changed")
 					continue
 				}
 				// For other errors (5xx, network issues), continue retrying
@@ -739,7 +767,6 @@ func (c *Client) establishConnection() error {
 	// shared global.
 	dialerCopy := *websocket.DefaultDialer
 	dialer := &dialerCopy
-	dialer.NetDialContext = c.dialContext
 
 	// Use new TLS configuration method
 	if c.tlsConfig.ClientCertFile != "" || c.tlsConfig.ClientKeyFile != "" || len(c.tlsConfig.CAFiles) > 0 || c.tlsConfig.PKCS12File != "" {
@@ -762,8 +789,26 @@ func (c *Client) establishConnection() error {
 
 	headers := http.Header{}
 	headers.Set("User-Agent", userAgent)
-	conn, resp, err := dialer.Dial(u.String(), headers)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Once connected, the dialer no longer looks at ctx while it waits for the handshake,
+	// so close the connection under it.
+	stopClosing := func() bool { return true }
+	dialer.NetDialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+		netConn, err := c.dialContext(dialCtx, network, addr)
+		if err == nil {
+			stopClosing = context.AfterFunc(ctx, func() { netConn.Close() })
+		}
+		return netConn, err
+	}
+	c.setCancelDial(cancel)
+	conn, resp, err := dialer.DialContext(ctx, u.String(), headers)
+	c.setCancelDial(nil)
+	stopClosing()
 	if err != nil {
+		if ctx.Err() != nil {
+			return errDialAbandoned
+		}
 		// Check if this is an unauthorized error (401)
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
 			logger.Error("websocket: WebSocket connection rejected with 401 Unauthorized")
@@ -1152,6 +1197,34 @@ func (c *Client) reconnect(old *websocket.Conn) {
 	default:
 		go c.connectWithRetry()
 	}
+}
+
+// Reconnect replaces the connection with a new one right away. Call it when the network
+// changes: the old connection still uses the previous network's address, and would
+// otherwise only be noticed as dead when its read deadline passes.
+func (c *Client) Reconnect() {
+	if c == nil || c.isDisconnected {
+		return
+	}
+
+	c.connMux.Lock()
+	conn := c.conn
+	cancelDial := c.cancelDial
+	c.connMux.Unlock()
+
+	if conn != nil {
+		logger.Info("websocket: Reconnecting because the network changed")
+		c.reconnect(conn)
+	} else if cancelDial != nil {
+		// Already connecting, but maybe over the previous network. The retry loop dials again.
+		cancelDial()
+	}
+}
+
+func (c *Client) setCancelDial(cancel context.CancelFunc) {
+	c.connMux.Lock()
+	defer c.connMux.Unlock()
+	c.cancelDial = cancel
 }
 
 func (c *Client) setConnected(status bool) {

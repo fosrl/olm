@@ -157,3 +157,25 @@ func TestBatchSenderGivesUp(t *testing.T) {
 		t.Fatal("item still pending after batchMaxAttempts sends")
 	}
 }
+
+func TestBatchSenderResendsSoonAfterReconnect(t *testing.T) {
+	b, sent := testBatchSender(1)
+	now := time.Now()
+	b.flush(now, true)
+	b.flush(now.Add(batchInterval), false)
+	if len(*sent) != 2 {
+		t.Fatalf("sent %d messages, want 2", len(*sent))
+	}
+
+	// The next retry isn't due for another 4 seconds
+	now = now.Add(batchInterval + batchRetryCheckTick)
+	b.flush(now, false)
+	if len(*sent) != 2 {
+		t.Fatalf("sent %d messages before the retry was due, want 2", len(*sent))
+	}
+	b.resendSoon()
+	b.flush(now, false)
+	if len(*sent) != 3 {
+		t.Fatalf("sent %d messages after a reconnect, want 3", len(*sent))
+	}
+}
