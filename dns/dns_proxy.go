@@ -648,6 +648,14 @@ func (p *DNSProxy) resolve(msg *dns.Msg) *dns.Msg {
 		}
 	}
 
+	// An HTTPS or SVCB record from upstream describes the public host of a
+	// name, with address hints and ECH keys that would take the client around
+	// the alias, so an alias has none.
+	isAlias := p.hasLocalAddressRecord(question.Name)
+	if isAlias && (question.Qtype == dns.TypeHTTPS || question.Qtype == dns.TypeSVCB) {
+		return noData(msg)
+	}
+
 	// If no local records, forward to the matching entry's servers, or to
 	// the upstream servers when it has none.
 	if response == nil {
@@ -662,6 +670,22 @@ func (p *DNSProxy) resolve(msg *dns.Msg) *dns.Msg {
 		logger.Error("Failed to get DNS response for %s", question.Name)
 		return serverFailure(msg)
 	}
+
+	// An alias often exists only here. NXDOMAIN from upstream would tell the
+	// client the whole name doesn't exist, its addresses included.
+	if isAlias && response.Rcode == dns.RcodeNameError {
+		return noData(msg)
+	}
+	return response
+}
+
+// noData answers query with NOERROR and no records: the name exists, but has
+// nothing of the type asked for.
+func noData(query *dns.Msg) *dns.Msg {
+	response := new(dns.Msg)
+	response.SetReply(query)
+	response.Authoritative = true
+	response.RecursionAvailable = true
 	return response
 }
 
