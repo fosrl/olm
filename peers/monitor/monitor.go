@@ -636,12 +636,13 @@ func (pm *PeerMonitor) handleConnectionStatusChange(siteID int, status Connectio
 	endpoint := pm.holepunchEndpoints[siteID]
 	pm.mutex.Unlock()
 
-	isLocal := localEndpoint != ""
-	if isLocal {
+	isLocal := false
+	if localEndpoint != "" {
 		// Report the active local endpoint rather than the public one; local and relay
 		// are mutually exclusive.
 		endpoint = localEndpoint
 		isRelayed = false
+		isLocal = IsLocalNetworkEndpoint(localEndpoint)
 	}
 
 	// Log status changes

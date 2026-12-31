@@ -2224,7 +2224,9 @@ endpoint=%s`, publicKeyHex, localEndpoint)
 	}
 
 	if pm.APIServer != nil {
-		pm.APIServer.UpdatePeerLocalStatus(siteId, localEndpoint, true)
+		// Not relayed either way, but only "local" on this device's own network.
+		pm.APIServer.UpdatePeerRelayStatus(siteId, localEndpoint, false)
+		pm.APIServer.UpdatePeerLocalStatus(siteId, localEndpoint, monitor.IsLocalNetworkEndpoint(localEndpoint))
 	}
 
 	logger.Info("Switched peer %d to local connection at %s", siteId, localEndpoint)

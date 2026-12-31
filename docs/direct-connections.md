@@ -18,7 +18,9 @@ protocol, the server's part and the reasons for the design are in
 | `websocket/version.go` | `SupportsPunch`: the server is 1.29.0 or later |
 
 Public IPv6 addresses and router mapped ports are "local endpoints" in this code.
-The name comes from when the list only had LAN addresses.
+The name comes from when the list only had LAN addresses. The status API only sets
+`isLocal` for the ones on the device's own network (`peers/monitor/local_network.go`),
+so the apps show the others as direct.
 
 ## Punch schedule
 
