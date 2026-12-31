@@ -284,16 +284,17 @@ func (o *Olm) flushPendingDNSBypassEndpoints() {
 // on each dial is safe because the websocket client only dials while it has
 // no live connection (initial connect, or reconnect after tearing the old one
 // down); a DNS change while connected has no effect on the established
-// connection and is picked up on the next dial. Only IPv4 addresses are
-// registered: the gateway route only captures IPv4, and bypass routes are
-// IPv4 host routes. Safe to call before the peer manager exists (see
+// connection and is picked up on the next dial. Addresses of both families
+// are registered; the peer manager only installs bypass routes for those its
+// gateway route captures (IPv6 only when the tunnel has an IPv6 address, see
+// peers.needsBypassRoute). Safe to call before the peer manager exists (see
 // flushPendingControlBypassEndpoints).
 func (o *Olm) updateControlBypassEndpoints(ips []string) {
 	pm := o.getPeerManager()
 
 	newBypassEndpoints := make(map[string]bool, len(ips))
 	for _, ip := range ips {
-		if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil {
+		if parsed := net.ParseIP(ip); parsed != nil {
 			newBypassEndpoints[ip] = true
 		}
 	}

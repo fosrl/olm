@@ -5,6 +5,7 @@ package olm
 import (
 	"encoding/binary"
 	"net"
+	"syscall"
 
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
@@ -68,12 +69,8 @@ func physicalDefaultInterfaceIndex(tunnelIface string) (uint32, bool) {
 // bindSocketToInterface sets IP_UNICAST_IF on conn so its packets leave
 // through the interface pin.v4, using only that interface's routes. Index 0
 // clears it.
-func bindSocketToInterface(conn *net.UDPConn, pin interfacePin) error {
+func bindSocketToInterface(rc syscall.RawConn, pin interfacePin) error {
 	index := pin.v4
-	rc, err := conn.SyscallConn()
-	if err != nil {
-		return err
-	}
 	// IP_UNICAST_IF takes the interface index in network byte order.
 	var b [4]byte
 	binary.BigEndian.PutUint32(b[:], index)

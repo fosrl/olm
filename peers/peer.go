@@ -11,6 +11,9 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
+// defaultRelayPort is the relay port of servers that don't send one.
+const defaultRelayPort = 21820
+
 // ConfigurePeer sets up or updates a peer within the WireGuard device.
 // If siteConfig.ActiveLocalEndpoint is set, it takes priority over both the relay and the
 // public endpoint since it's a directly-reachable address on the site host's local network.
@@ -22,7 +25,13 @@ func ConfigurePeer(dev *device.Device, siteConfig SiteConfig, privateKey wgtypes
 	} else {
 		var endpoint string
 		if relay && siteConfig.RelayEndpoint != "" {
-			endpoint = formatEndpoint(siteConfig.RelayEndpoint)
+			// The server sends the relay's host and port separately when it relays a
+			// peer, and as host:port when it updates one.
+			relayPort := siteConfig.RelayPort
+			if relayPort == 0 {
+				relayPort = defaultRelayPort
+			}
+			endpoint = util.WithDefaultPort(siteConfig.RelayEndpoint, int(relayPort))
 		} else {
 			endpoint = formatEndpoint(siteConfig.Endpoint)
 		}

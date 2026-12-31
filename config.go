@@ -61,6 +61,7 @@ type OlmConfig struct {
 	OverrideDNS                       bool   `json:"overrideDNS"`
 	TunnelDNS                         bool   `json:"tunnelDNS"`
 	DisableRelay                      bool   `json:"disableRelay"`
+	DisableTCPRelay                   bool   `json:"disableTcpRelay"`
 	DisableJIT                        bool   `json:"disableJit"`
 	PreferLocalRoutes                 bool   `json:"preferLocalRoutes"`
 	SubnetRouter                      bool   `json:"subnetRouter"`
@@ -131,6 +132,7 @@ func DefaultConfig() *OlmConfig {
 	config.sources["overrideDNS"] = string(SourceDefault)
 	config.sources["tunnelDNS"] = string(SourceDefault)
 	config.sources["disableRelay"] = string(SourceDefault)
+	config.sources["disableTcpRelay"] = string(SourceDefault)
 	config.sources["disableJit"] = string(SourceDefault)
 	config.sources["preferLocalRoutes"] = string(SourceDefault)
 	config.sources["subnetRouter"] = string(SourceDefault)
@@ -302,6 +304,10 @@ func loadConfigFromEnv(config *OlmConfig) {
 		config.DisableRelay = true
 		config.sources["disableRelay"] = string(SourceEnv)
 	}
+	if val := os.Getenv("DISABLE_TCP_RELAY"); val == "true" {
+		config.DisableTCPRelay = true
+		config.sources["disableTcpRelay"] = string(SourceEnv)
+	}
 	if val := os.Getenv("DISABLE_JIT"); val == "true" {
 		config.DisableJIT = true
 		config.sources["disableJit"] = string(SourceEnv)
@@ -353,6 +359,7 @@ func loadConfigFromCLI(config *OlmConfig, args []string) (bool, bool, error) {
 		"disableHolepunch":                  config.DisableHolepunch,
 		"overrideDNS":                       config.OverrideDNS,
 		"disableRelay":                      config.DisableRelay,
+		"disableTcpRelay":                   config.DisableTCPRelay,
 		"disableJit":                        config.DisableJIT,
 		"preferLocalRoutes":                 config.PreferLocalRoutes,
 		"tunnelDNS":                         config.TunnelDNS,
@@ -383,6 +390,7 @@ func loadConfigFromCLI(config *OlmConfig, args []string) (bool, bool, error) {
 	serviceFlags.BoolVar(&config.DisableHolepunch, "disable-holepunch", config.DisableHolepunch, "Disable hole punching")
 	serviceFlags.BoolVar(&config.OverrideDNS, "override-dns", config.OverrideDNS, "When enabled, the client uses custom DNS servers to resolve internal resources and aliases. This overrides your system's default DNS settings. Queries that cannot be resolved as a Pangolin resource will be forwarded to your configured Upstream DNS Server. (default false)")
 	serviceFlags.BoolVar(&config.DisableRelay, "disable-relay", config.DisableRelay, "Disable relay connections")
+	serviceFlags.BoolVar(&config.DisableTCPRelay, "disable-tcp-relay", config.DisableTCPRelay, "Do not relay over TCP port 443 when the network blocks UDP")
 	serviceFlags.BoolVar(&config.DisableJIT, "disable-jit", config.DisableJIT, "Ask the server to send every site at connect time instead of connecting them just in time when the client has many sites (default false)")
 	serviceFlags.BoolVar(&config.PreferLocalRoutes, "prefer-local-routes", config.PreferLocalRoutes, "Add tunnel routes with a high metric so overlapping local/connected routes take precedence (default false)")
 	serviceFlags.BoolVar(&config.TunnelDNS, "tunnel-dns", config.TunnelDNS, "When enabled, DNS queries are routed through the tunnel for remote resolution. To ensure queries are tunneled correctly, you must define the DNS server as a Pangolin resource and enter its address as an Upstream DNS Server. (default false)")
@@ -474,6 +482,9 @@ func loadConfigFromCLI(config *OlmConfig, args []string) (bool, bool, error) {
 	}
 	if config.DisableRelay != origValues["disableRelay"].(bool) {
 		config.sources["disableRelay"] = string(SourceCLI)
+	}
+	if config.DisableTCPRelay != origValues["disableTcpRelay"].(bool) {
+		config.sources["disableTcpRelay"] = string(SourceCLI)
 	}
 	if config.DisableJIT != origValues["disableJit"].(bool) {
 		config.sources["disableJit"] = string(SourceCLI)
@@ -618,6 +629,10 @@ func mergeConfigs(dest, src *OlmConfig) {
 		dest.DisableRelay = src.DisableRelay
 		dest.sources["disableRelay"] = string(SourceFile)
 	}
+	if src.DisableTCPRelay {
+		dest.DisableTCPRelay = src.DisableTCPRelay
+		dest.sources["disableTcpRelay"] = string(SourceFile)
+	}
 	if src.DisableJIT {
 		dest.DisableJIT = src.DisableJIT
 		dest.sources["disableJit"] = string(SourceFile)
@@ -751,6 +766,7 @@ func (c *OlmConfig) ShowConfig() {
 	fmt.Printf("  override-dns          = %v [%s]\n", c.OverrideDNS, getSource("overrideDNS"))
 	fmt.Printf("  tunnel-dns            = %v [%s]\n", c.TunnelDNS, getSource("tunnelDNS"))
 	fmt.Printf("  disable-relay         = %v [%s]\n", c.DisableRelay, getSource("disableRelay"))
+	fmt.Printf("  disable-tcp-relay     = %v [%s]\n", c.DisableTCPRelay, getSource("disableTcpRelay"))
 	fmt.Printf("  disable-jit           = %v [%s]\n", c.DisableJIT, getSource("disableJit"))
 	fmt.Printf("  prefer-local-routes   = %v [%s]\n", c.PreferLocalRoutes, getSource("preferLocalRoutes"))
 	fmt.Printf("  subnet-router         = %v [%s]\n", c.SubnetRouter, getSource("subnetRouter"))

@@ -2,7 +2,7 @@
 
 package olm
 
-import "net"
+import "syscall"
 
 // physicalBindSupported is false here: the shared socket follows the
 // routing table. macOS/iOS NetworkExtension keeps the provider's own
@@ -13,6 +13,6 @@ func physicalDefaultInterfaces(tunnelIface string) interfacePin {
 	return interfacePin{}
 }
 
-func bindSocketToInterface(conn *net.UDPConn, pin interfacePin) error {
+func bindSocketToInterface(rc syscall.RawConn, pin interfacePin) error {
 	return nil
 }
